@@ -189,58 +189,126 @@ async def run_drama_pipeline(
         ep_dir.mkdir(parents=True, exist_ok=True)
 
         # Download episodes (resolve stream right before downloading to avoid token expiry)
-        sem = asyncio.Semaphore(concurrency)
-        failed: list[tuple[Episode, str]] = []
         downloaded_files: dict[int, tuple[Path, str]] = {}
+        failed: dict[int, tuple[Episode, str]] = {}
 
-        progress = Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            TimeElapsedColumn(),
-            console=console,
+        async def _download_batch(episodes_to_get: list[Episode], max_workers: int, label: str) -> None:
+            sem = asyncio.Semaphore(max_workers)
+            progress = Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                console=console,
+            )
+
+            async def _worker(ep: Episode, task_id) -> None:
+                dest = ep_dir / f"ep_{ep.index:03d}.mp4"
+                async with sem:
+                    try:
+                        if is_valid_video(dest):
+                            downloaded_files[ep.index] = (dest, ep.title)
+                            failed.pop(ep.index, None)
+                            return
+
+                        stream_url, headers = await adapter.resolve_episode_stream(
+                            ep, session, preferred_quality=preferred_quality
+                        )
+                        await download_episode(stream_url, dest, headers=headers)
+                        downloaded_files[ep.index] = (dest, ep.title)
+                        failed.pop(ep.index, None)
+                    except Exception as exc:
+                        failed[ep.index] = (ep, str(exc))
+                    finally:
+                        progress.advance(task_id)
+
+            with progress:
+                task_id = progress.add_task(label, total=len(episodes_to_get))
+                if max_workers == 1:
+                    for ep in episodes_to_get:
+                        await _worker(ep, task_id)
+                        if ep.index in failed:
+                            await asyncio.sleep(1.0)
+                else:
+                    await asyncio.gather(*(_worker(ep, task_id) for ep in episodes_to_get))
+
+        await _download_batch(
+            selected_episodes,
+            max_workers=concurrency,
+            label=f"Downloading {len(selected_episodes)} episodes...",
         )
 
-        async def _worker(ep: Episode, task_id) -> None:
-            dest = ep_dir / f"ep_{ep.index:03d}.mp4"
-            async with sem:
-                try:
-                    if is_valid_video(dest):
-                        downloaded_files[ep.index] = (dest, ep.title)
-                        progress.advance(task_id)
-                        return
-
-                    stream_url, headers = await adapter.resolve_episode_stream(
-                        ep, session, preferred_quality=preferred_quality
-                    )
-                    await download_episode(stream_url, dest, headers=headers)
-                    downloaded_files[ep.index] = (dest, ep.title)
-                except Exception as exc:
-                    failed.append((ep, str(exc)))
-                finally:
-                    progress.advance(task_id)
-
-        with progress:
-            task_id = progress.add_task(
-                f"Downloading {len(selected_episodes)} episodes...",
-                total=len(selected_episodes),
+        # Automatic sequential retry pass for any failed episodes
+        if failed:
+            retry_eps = [failed[idx][0] for idx in sorted(failed)]
+            console.print(
+                f"\n[yellow]{len(retry_eps)} episode(s) failed — automatically retrying one-by-one...[/yellow]"
             )
-            await asyncio.gather(*(_worker(ep, task_id) for ep in selected_episodes))
+            await _download_batch(
+                retry_eps,
+                max_workers=1,
+                label=f"Retrying {len(retry_eps)} failed episode(s)...",
+            )
 
-    if failed:
-        console.print(f"\n[yellow]Warning: {len(failed)} episode(s) failed to download:[/yellow]")
-        for ep, err in failed[:10]:
-            console.print(f"  - Ep {ep.index} ({ep.title}): {err[:160]}")
+        # Strict completeness check before stitching
+        allow_partial = False
+        while failed:
+            missing_nums = ", ".join(str(idx) for idx in sorted(failed))
+            console.print(
+                Panel.fit(
+                    f"[bold red]{len(failed)} of {len(selected_episodes)} episode(s) failed to download![/bold red]\n"
+                    f"Missing episode(s): [yellow]{missing_nums}[/yellow]\n"
+                    f"Downloaded so far: [green]{len(downloaded_files)}[/green] (saved in {ep_dir})",
+                    title="Incomplete Download — Stitch Paused",
+                    border_style="red",
+                )
+            )
+            for idx in sorted(failed)[:10]:
+                ep, err = failed[idx]
+                console.print(f"  [red]-[/red] Ep {ep.index} ({ep.title}): {err[:180]}")
+
+            if not interactive:
+                console.print(
+                    "[red]Aborting stitch because episodes are missing.[/red] "
+                    "Re-run the same command to resume only the missing episodes."
+                )
+                return None
+
+            console.print(
+                "\n  [cyan][1][/cyan] Retry missing episodes now\n"
+                "  [cyan][2][/cyan] Abort without stitching (keep downloaded episodes to resume later)\n"
+                "  [cyan][3][/cyan] Stitch partial video anyway (will be marked INCOMPLETE)\n"
+            )
+            action = Prompt.ask("What would you like to do?", choices=["1", "2", "3"], default="1")
+            if action == "1":
+                retry_eps = [failed[idx][0] for idx in sorted(failed)]
+                await _download_batch(
+                    retry_eps,
+                    max_workers=1,
+                    label=f"Retrying {len(retry_eps)} missing episode(s)...",
+                )
+            elif action == "2":
+                console.print(
+                    f"[yellow]Aborted without stitching.[/yellow] "
+                    f"Your {len(downloaded_files)} downloaded episode(s) are safely kept in:\n  {ep_dir}"
+                )
+                return None
+            else:
+                allow_partial = True
+                break
 
     ordered_files = [downloaded_files[ep.index] for ep in selected_episodes if ep.index in downloaded_files]
     if not ordered_files:
         console.print("[red]No episodes were downloaded successfully. Aborting stitch.[/red]")
         return None
 
+    is_incomplete = bool(failed) and allow_partial
     final_name = f"{safe_title}.mp4"
     if len(selected_episodes) < len(series.episodes):
         final_name = f"{safe_title} (Ep {selected_indices[0]}-{selected_indices[-1]}).mp4"
+    if is_incomplete:
+        final_name = final_name.replace(".mp4", f" (INCOMPLETE - missing {len(failed)} eps).mp4")
     final_path = series_dir / final_name
 
     with console.status(f"[bold green]Stitching {len(ordered_files)} episodes with FFmpeg...[/bold green]"):
@@ -252,16 +320,27 @@ async def run_drama_pipeline(
         )
 
     size_mb = out_path.stat().st_size / (1024 * 1024)
+    panel_title = (
+        f"Partial Drama Created (Missing {len(failed)} Episode(s))"
+        if is_incomplete
+        else "Full Drama Created"
+    )
+    panel_border = "yellow" if is_incomplete else "green"
+    header_line = (
+        f"[bold yellow]Partial stitch completed ({len(ordered_files)}/{len(selected_episodes)} episodes).[/bold yellow]"
+        if is_incomplete
+        else f"[bold green]Done! All {len(ordered_files)}/{len(selected_episodes)} episodes stitched.[/bold green]"
+    )
     console.print(
         Panel.fit(
-            f"[bold green]Done![/bold green]\n"
+            f"{header_line}\n"
             f"File: [bold]{out_path}[/bold]\n"
             f"Size: [cyan]{size_mb:.1f} MB[/cyan]   "
             f"Duration: [cyan]{_format_duration(total_dur)}[/cyan]\n"
             f"Mode: [magenta]{mode}[/magenta]   "
             f"Chapters: [cyan]{'Yes' if add_chapters else 'No'}[/cyan]",
-            title="Full Drama Created",
-            border_style="green",
+            title=panel_title,
+            border_style=panel_border,
         )
     )
 
