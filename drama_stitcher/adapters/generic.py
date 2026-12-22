@@ -24,6 +24,7 @@ class GenericAdapter(SiteAdapter):
             await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
             await session.strip_overlays(page)
             await asyncio.sleep(2.0)
+            await session.wait_for_human_if_needed(page, host)
 
             title = (await page.title()).split("|")[0].split("—")[0].strip() or "Drama"
             links = await page.eval_on_selector_all(

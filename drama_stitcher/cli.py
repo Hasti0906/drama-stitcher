@@ -139,8 +139,12 @@ async def run_drama_pipeline(
     adapter = get_adapter(template_name)
 
     async with BrowserSession(headless=not visible_browser) as session:
-        with console.status(f"[bold cyan]Crawling series info using '{template_name}' adapter...[/bold cyan]"):
+        if visible_browser:
+            console.print(f"[bold cyan]Opening visible browser with '{template_name}' adapter...[/bold cyan]")
             series = await adapter.fetch_series(url, session, preferred_quality=preferred_quality)
+        else:
+            with console.status(f"[bold cyan]Crawling series info using '{template_name}' adapter...[/bold cyan]"):
+                series = await adapter.fetch_series(url, session, preferred_quality=preferred_quality)
 
         console.print(
             Panel.fit(

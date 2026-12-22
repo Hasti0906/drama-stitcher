@@ -34,14 +34,7 @@ class DramatipAdapter(SiteAdapter):
             await page.goto(series_url, wait_until="domcontentloaded", timeout=45_000)
             await session.strip_overlays(page)
             await asyncio.sleep(1.5)
-
-            page_title = (await page.title()).strip()
-            if "just a moment" in page_title.lower() or page_title.lower() == host:
-                raise RuntimeError(
-                    f"{host} presented a Cloudflare / anti-bot verification page in headless mode. "
-                    "Re-run with Visible Browser mode enabled (Settings -> Visible Browser, or --visible) "
-                    "so you can complete any verification directly in the browser window."
-                )
+            await session.wait_for_human_if_needed(page, host)
 
             # Extract JSON-LD TVSeries metadata
             ld_data = await page.eval_on_selector_all(
@@ -148,6 +141,7 @@ class DramatipAdapter(SiteAdapter):
         try:
             await page.goto(episode.page_url, wait_until="domcontentloaded", timeout=45_000)
             await session.strip_overlays(page)
+            await session.wait_for_human_if_needed(page, host)
 
             # Give hydration a moment to request the manifest automatically
             try:

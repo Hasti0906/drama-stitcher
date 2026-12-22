@@ -75,6 +75,7 @@ class DramafrenAdapter(SiteAdapter):
         try:
             await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
             await session.strip_overlays(page)
+            await session.wait_for_human_if_needed(page, host)
 
             # Wait up to 12 seconds for the site's own admin-ajax.php call
             try:
