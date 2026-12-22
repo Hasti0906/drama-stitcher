@@ -1,4 +1,4 @@
-"""Playwright browser helper with ad-blocking, popup suppression, and visible-mode pause."""
+"""Playwright browser helper with ad-blocking (headless) and clean visible-mode pause."""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ def _looks_like_challenge(title: str, host: str) -> bool:
 
 
 class BrowserSession:
-    """Async context manager for a clean, ad-blocked Chromium session."""
+    """Async context manager for a Chromium session."""
 
     def __init__(self, headless: bool = True) -> None:
         self.headless = headless
@@ -96,30 +96,20 @@ class BrowserSession:
 
     async def __aenter__(self) -> "BrowserSession":
         self._pw = await async_playwright().start()
-        launch_args = [
-            "--disable-blink-features=AutomationControlled",
-            "--no-sandbox",
-        ]
 
         if not self.headless:
-            # Persistent profile in visible mode keeps cookies so you don't re-verify every run
+            # Visible mode: use a normal persistent profile with real browser headers (no UA spoofing)
             PROFILE_DIR.mkdir(parents=True, exist_ok=True)
             self._persistent = True
             self.context = await self._pw.chromium.launch_persistent_context(
                 user_data_dir=str(PROFILE_DIR),
                 headless=False,
-                args=launch_args,
-                user_agent=DEFAULT_USER_AGENT,
                 viewport={"width": 1280, "height": 900},
                 locale="en-US",
             )
         else:
-            self.browser = await self._pw.chromium.launch(
-                headless=True,
-                args=launch_args,
-            )
+            self.browser = await self._pw.chromium.launch(headless=True)
             self.context = await self.browser.new_context(
-                user_agent=DEFAULT_USER_AGENT,
                 viewport={"width": 1280, "height": 900},
                 locale="en-US",
             )
@@ -137,33 +127,29 @@ class BrowserSession:
         assert self.context is not None
         page = await self.context.new_page()
 
-        # Close ONLY ad popups opened by scripts (never close pages opened by our own code!)
+        # Close ONLY ad popups opened by scripts
         page.on("popup", lambda popup: asyncio.create_task(popup.close()))
 
-        async def _route_filter(route: Route) -> None:
-            url = route.request.url
-            host = (urlparse(url).hostname or "").lower()
-            rtype = route.request.resource_type
+        # In visible mode, avoid intercepting requests with page.route so standard site/Cloudflare
+        # verification flows work identically to a normal browser tab.
+        if self.headless:
+            async def _route_filter(route: Route) -> None:
+                url = route.request.url
+                host = (urlparse(url).hostname or "").lower()
+                rtype = route.request.resource_type
 
-            # Block known ad networks
-            if any(k in host for k in BLOCKED_DOMAIN_KEYWORDS):
-                await route.abort()
-                return
+                if any(k in host for k in BLOCKED_DOMAIN_KEYWORDS):
+                    await route.abort()
+                    return
 
-            # In headless mode, skip heavy third-party images/fonts; in visible mode keep UI intact
-            if self.headless and rtype in ("image", "font") and allowed_host and allowed_host not in host:
-                await route.abort()
-                return
+                if rtype in ("image", "font") and allowed_host and allowed_host not in host:
+                    await route.abort()
+                    return
 
-            await route.continue_()
+                await route.continue_()
 
-        await page.route("**/*", _route_filter)
-        await page.add_init_script(
-            """
-            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-            window.open = () => null;
-            """
-        )
+            await page.route("**/*", _route_filter)
+
         return page
 
     @staticmethod
@@ -203,7 +189,7 @@ class BrowserSession:
                 f"[bold yellow]Action Needed in Browser Window[/bold yellow]\n"
                 f"Site: [cyan]{host}[/cyan]\n"
                 "The browser window will stay open as long as you need.\n"
-                "Wait for the drama page to load (or complete any check in the window),\n"
+                "Complete the check / wait for the drama page to load in the browser window,\n"
                 "then come back here and press [bold green]ENTER[/bold green] to continue.",
                 border_style="yellow",
             )
