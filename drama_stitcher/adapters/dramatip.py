@@ -5,10 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from typing import Optional
 from urllib.parse import urlparse
+
+from playwright.async_api import Page
 
 from ..browser import BrowserSession
 from .base import Episode, SeriesInfo, SiteAdapter
+
+_STREAM_RE = re.compile(
+    r'https?://[^\s"\'<>\\]+?\.(?:m3u8|mp4|mpd)(?:\?[^\s"\'<>\\]*)?',
+    re.IGNORECASE,
+)
 
 
 def _normalize_series_url(url: str) -> str:
@@ -18,8 +26,40 @@ def _normalize_series_url(url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}{clean_path}"
 
 
+def _unescape_rsc(text: str) -> str:
+    """Unescape Next.js RSC/JSON string escapes so signed query params stay intact."""
+    return (
+        text.replace("\\\\/", "/")
+        .replace("\\/", "/")
+        .replace("\\\\u0026", "&")
+        .replace("\\u0026", "&")
+        .replace("&amp;", "&")
+    )
+
+
+def _extract_stream_urls_from_text(text: str) -> list[str]:
+    cleaned = _unescape_rsc(text)
+    found: list[str] = []
+    for m in _STREAM_RE.findall(cleaned):
+        lower = m.lower()
+        if any(skip in lower for skip in ("doubleclick", "googlesyndication", "adservice", "popads")):
+            continue
+        if m not in found:
+            found.append(m)
+    return found
+
+
 class DramatipAdapter(SiteAdapter):
     name = "dramatip"
+
+    def __init__(self) -> None:
+        self._page_lock = asyncio.Lock()
+        self._shared_page: Optional[Page] = None
+
+    async def _get_page(self, session: BrowserSession, host: str) -> Page:
+        if self._shared_page is None or self._shared_page.is_closed():
+            self._shared_page = await session.new_clean_page(allowed_host=host)
+        return self._shared_page
 
     async def fetch_series(
         self, url: str, session: BrowserSession, preferred_quality: str = "1080"
@@ -29,12 +69,21 @@ class DramatipAdapter(SiteAdapter):
         host = (parsed.hostname or "").lower()
         origin = f"{parsed.scheme}://{parsed.netloc}"
 
-        page = await session.new_clean_page(allowed_host=host)
-        try:
-            await page.goto(series_url, wait_until="domcontentloaded", timeout=45_000)
+        async with self._page_lock:
+            page = await self._get_page(session, host)
+            await page.goto(series_url, wait_until="load", timeout=45_000)
             await session.strip_overlays(page)
             await asyncio.sleep(1.5)
             await session.wait_for_human_if_needed(page, host)
+
+            # Wait briefly for hydrated JSON-LD or episode links if PPR is still streaming
+            try:
+                await page.wait_for_selector(
+                    'script[type="application/ld+json"], a[href*="/episode-"]',
+                    timeout=10_000,
+                )
+            except Exception:
+                pass
 
             # Extract JSON-LD TVSeries metadata
             ld_data = await page.eval_on_selector_all(
@@ -96,8 +145,6 @@ class DramatipAdapter(SiteAdapter):
                 episodes=episodes,
                 available_qualities=["auto"],
             )
-        finally:
-            await page.close()
 
     async def resolve_episode_stream(
         self, episode: Episode, session: BrowserSession, preferred_quality: str = "1080"
@@ -108,89 +155,131 @@ class DramatipAdapter(SiteAdapter):
         parsed = urlparse(episode.page_url)
         host = (parsed.hostname or "").lower()
         origin = f"{parsed.scheme}://{parsed.netloc}"
-        page = await session.new_clean_page(allowed_host=host)
 
-        found_urls: list[str] = []
-        stream_event = asyncio.Event()
+        # Serialize browser navigation on ONE reusable tab: avoids tab spam, caches JS chunks,
+        # prevents Cloudflare multi-tab throttling, and still allows concurrent downloads!
+        async with self._page_lock:
+            page = await self._get_page(session, host)
 
-        def _check_url(u: str) -> None:
-            lower = u.lower()
-            if any(ext in lower for ext in (".m3u8", ".mp4", ".mpd")) and not any(
-                skip in lower for skip in ("doubleclick", "googlesyndication", "ads")
-            ):
-                if u not in found_urls:
-                    found_urls.append(u)
+            found: list[tuple[str, dict[str, str]]] = []
+            stream_event = asyncio.Event()
+
+            def _record(u: str, req_headers: Optional[dict[str, str]] = None) -> None:
+                lower = u.lower()
+                if any(skip in lower for skip in ("doubleclick", "googlesyndication", "adservice", "popads")):
+                    return
+                if not any(u == existing[0] for existing in found):
+                    hdrs: dict[str, str] = {}
+                    if req_headers:
+                        for k in ("referer", "origin", "user-agent"):
+                            if req_headers.get(k):
+                                hdrs[k.title()] = req_headers[k]
+                    found.append((u, hdrs))
                     stream_event.set()
 
-        page.on("request", lambda req: _check_url(req.url))
+            def _on_request(req) -> None:
+                lower = req.url.lower()
+                if any(ext in lower for ext in (".m3u8", ".mp4", ".mpd")):
+                    _record(req.url, req.headers)
 
-        async def _on_response(resp) -> None:
-            ct = (resp.headers.get("content-type") or "").lower()
-            if "mpegurl" in ct or "video/mp4" in ct or "dash+xml" in ct:
-                _check_url(resp.url)
-            elif "application/json" in ct and host in resp.url:
-                try:
-                    txt = await resp.text()
-                    for m in re.findall(r'https?://[^\s"\'\\]+?\.(?:m3u8|mp4)(?:\?[^\s"\'\\]*)?', txt):
-                        _check_url(m.replace("\\/", "/"))
-                except Exception:
-                    pass
+            async def _on_response(resp) -> None:
+                ct = (resp.headers.get("content-type") or "").lower()
+                if "mpegurl" in ct or "video/mp4" in ct or "dash+xml" in ct:
+                    _record(resp.url, resp.request.headers)
+                elif ("application/json" in ct or "text/x-component" in ct) and host in resp.url:
+                    try:
+                        txt = await resp.text()
+                        for u in _extract_stream_urls_from_text(txt):
+                            _record(u, {"referer": f"{origin}/"})
+                    except Exception:
+                        pass
 
-        page.on("response", _on_response)
+            page.on("request", _on_request)
+            page.on("response", _on_response)
 
-        try:
-            await page.goto(episode.page_url, wait_until="domcontentloaded", timeout=45_000)
-            await session.strip_overlays(page)
-            await session.wait_for_human_if_needed(page, host)
-
-            # Give hydration a moment to request the manifest automatically
             try:
-                await asyncio.wait_for(stream_event.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                pass
+                await page.goto(episode.page_url, wait_until="load", timeout=45_000)
+                await session.strip_overlays(page)
+                await session.wait_for_human_if_needed(page, host)
 
-            # Check HTML/RSC payload for embedded m3u8/mp4 URLs if not yet triggered
-            if not found_urls:
+                # 1. Fast check: scan full unescaped HTML / Next.js RSC flight payload
                 html = await page.content()
-                for m in re.findall(r'https?://[^\s"\'\\<>]+?\.(?:m3u8|mp4)(?:\?[^\s"\'\\<>]*)?', html):
-                    _check_url(m.replace("\\/", "/"))
+                for u in _extract_stream_urls_from_text(html):
+                    _record(u, {"referer": f"{origin}/"})
 
-            # If still waiting, try triggering the <video> play cleanly via JS (never clicking ad overlays)
-            if not found_urls:
-                try:
-                    await page.evaluate(
-                        """() => {
-                            const v = document.querySelector('video');
-                            if (v) { v.muted = true; v.play().catch(() => {}); }
-                        }"""
+                # 2. If not in HTML yet, trigger the Play facade button cleanly via DOM JS
+                #    (avoids clicking on top-level ad/scareware overlays!)
+                if not found:
+                    try:
+                        await page.evaluate(
+                            """() => {
+                                // Remove intrusive overlay containers before triggering Play
+                                document.querySelectorAll('#safePopupArea, [class*="__content-block"], iframe[id^="container-"]').forEach(el => el.remove());
+                                const playBtn = document.querySelector('button[aria-label="Play"], button[aria-label*="play" i], .player-stage button');
+                                if (playBtn) playBtn.click();
+                                const v = document.querySelector('video');
+                                if (v) { v.muted = true; v.play().catch(() => {}); }
+                            }"""
+                        )
+                    except Exception:
+                        pass
+
+                    # Wait up to 12s for lazy-loaded player chunks + HLS/MP4 request
+                    try:
+                        await asyncio.wait_for(stream_event.wait(), timeout=12.0)
+                    except asyncio.TimeoutError:
+                        pass
+
+                # 3. Secondary check: after Play mounted <video>, try triggering video.play()
+                if not found:
+                    try:
+                        await page.evaluate(
+                            """() => {
+                                const v = document.querySelector('video');
+                                if (v) { v.muted = true; v.play().catch(() => {}); }
+                            }"""
+                        )
+                        await asyncio.wait_for(stream_event.wait(), timeout=6.0)
+                    except Exception:
+                        pass
+
+                # 4. Final fallback: inspect <video> currentSrc or re-scan updated DOM
+                if not found:
+                    try:
+                        src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
+                        if src and src.startswith("http"):
+                            _record(src, {"referer": f"{origin}/"})
+                    except Exception:
+                        pass
+
+                if not found:
+                    # Capture diagnostic info so the user sees WHY it failed
+                    v_info = ""
+                    try:
+                        v_info = await page.evaluate(
+                            """() => {
+                                const v = document.querySelector('video');
+                                const b = document.querySelector('button[aria-label="Play"]');
+                                return `title=${document.title} | video=${v ? v.src : 'none'} | playBtn=${Boolean(b)}`;
+                            }"""
+                        )
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"No .m3u8/.mp4 stream captured for {episode.title} ({v_info})"
                     )
+
+                # Prefer HLS master playlist (.m3u8) or MP4
+                m3u8s = [item for item in found if ".m3u8" in item[0].lower()]
+                chosen_url, chosen_headers = m3u8s[0] if m3u8s else found[0]
+                if not chosen_headers:
+                    chosen_headers = {"Referer": f"{origin}/", "Origin": origin}
+                episode.stream_url = chosen_url
+                episode.headers = chosen_headers
+                return chosen_url, chosen_headers
+            finally:
+                try:
+                    page.remove_listener("request", _on_request)
+                    page.remove_listener("response", _on_response)
                 except Exception:
                     pass
-                try:
-                    await asyncio.wait_for(stream_event.wait(), timeout=10.0)
-                except asyncio.TimeoutError:
-                    pass
-
-            if not found_urls:
-                # Check if <video> has a direct non-blob src
-                try:
-                    src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
-                    if src and src.startswith("http"):
-                        found_urls.append(src)
-                except Exception:
-                    pass
-
-            if not found_urls:
-                raise RuntimeError(
-                    f"Could not capture video stream (.m3u8/.mp4) for {episode.title} ({episode.page_url})."
-                )
-
-            # Prefer master/m3u8 or mp4
-            m3u8s = [u for u in found_urls if ".m3u8" in u.lower()]
-            chosen = m3u8s[0] if m3u8s else found_urls[0]
-            headers = {"Referer": f"{origin}/", "Origin": origin}
-            episode.stream_url = chosen
-            episode.headers = headers
-            return chosen, headers
-        finally:
-            await page.close()

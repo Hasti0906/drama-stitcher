@@ -64,10 +64,16 @@ async def download_direct_mp4(
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
         try:
+            # On retry after a 403, also try without Referer/Origin (some CDNs enforce no-referrer)
+            attempt_headers = dict(req_headers)
+            if attempt >= 2 and isinstance(last_err, httpx.HTTPStatusError) and last_err.response.status_code == 403:
+                attempt_headers.pop("Referer", None)
+                attempt_headers.pop("Origin", None)
+
             async with httpx.AsyncClient(
                 follow_redirects=True,
                 timeout=httpx.Timeout(connect=20.0, read=60.0, write=30.0, pool=20.0),
-                headers=req_headers,
+                headers=attempt_headers,
             ) as client:
                 async with client.stream("GET", url) as resp:
                     resp.raise_for_status()
@@ -106,19 +112,7 @@ def _ytdlp_executable() -> list[str]:
     return [sys.executable, "-m", "yt_dlp"]
 
 
-async def download_hls_stream(
-    url: str,
-    dest: Path,
-    headers: Optional[dict[str, str]] = None,
-    retries: int = 3,
-) -> Path:
-    """Download an HLS (.m3u8) or DASH stream to MP4 using yt-dlp (with ffmpeg fallback)."""
-    if is_valid_video(dest):
-        return dest
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_out = dest.with_name(dest.stem + ".tmp.mp4")
-
+async def _run_ytdlp_once(url: str, tmp_out: Path, req_headers: dict[str, str], retries: int) -> tuple[bool, str]:
     cmd = [
         *_ytdlp_executable(),
         "--no-warnings",
@@ -134,9 +128,6 @@ async def download_hls_stream(
         "-o",
         str(tmp_out),
     ]
-    req_headers = {"User-Agent": DEFAULT_USER_AGENT}
-    if headers:
-        req_headers.update(headers)
     for k, v in req_headers.items():
         cmd.extend(["--add-header", f"{k}:{v}"])
     cmd.append(url)
@@ -147,13 +138,44 @@ async def download_hls_stream(
         stderr=asyncio.subprocess.PIPE,
     )
     _, stderr = await proc.communicate()
-
     if proc.returncode == 0 and is_valid_video(tmp_out):
+        return True, ""
+    if tmp_out.exists():
+        tmp_out.unlink(missing_ok=True)
+    return False, stderr.decode(errors="ignore")[:300]
+
+
+async def download_hls_stream(
+    url: str,
+    dest: Path,
+    headers: Optional[dict[str, str]] = None,
+    retries: int = 3,
+) -> Path:
+    """Download an HLS (.m3u8) or DASH stream to MP4 using yt-dlp (with no-referer & ffmpeg fallback)."""
+    if is_valid_video(dest):
+        return dest
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_out = dest.with_name(dest.stem + ".tmp.mp4")
+
+    req_headers = {"User-Agent": DEFAULT_USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+
+    ok, err1 = await _run_ytdlp_once(url, tmp_out, req_headers, retries)
+    if ok:
         tmp_out.replace(dest)
         return dest
 
-    if tmp_out.exists():
-        tmp_out.unlink(missing_ok=True)
+    # Retry without Referer/Origin if CDN rejects cross-origin Referer (e.g. GoodShort no-referrer)
+    if "Referer" in req_headers or "Origin" in req_headers:
+        no_ref_headers = {k: v for k, v in req_headers.items() if k.lower() not in ("referer", "origin")}
+        ok2, err_noref = await _run_ytdlp_once(url, tmp_out, no_ref_headers, retries)
+        if ok2:
+            tmp_out.replace(dest)
+            return dest
+        if err_noref:
+            err1 = f"{err1} | no-ref: {err_noref}"
 
     # Fallback: direct ffmpeg HLS remux
     ff_cmd = ["ffmpeg", "-y", "-v", "error"]
@@ -177,8 +199,8 @@ async def download_hls_stream(
         tmp_out.unlink(missing_ok=True)
 
     raise RuntimeError(
-        f"HLS download failed for {url}.\nyt-dlp: {stderr.decode(errors='ignore')[:300]}\n"
-        f"ffmpeg: {stderr2.decode(errors='ignore')[:300]}"
+        f"HLS download failed for {url}.\nyt-dlp: {err1[:240]}\n"
+        f"ffmpeg: {stderr2.decode(errors='ignore')[:240]}"
     )
 
 

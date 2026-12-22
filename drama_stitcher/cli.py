@@ -192,8 +192,13 @@ async def run_drama_pipeline(
         downloaded_files: dict[int, tuple[Path, str]] = {}
         failed: dict[int, tuple[Episode, str]] = {}
 
-        async def _download_batch(episodes_to_get: list[Episode], max_workers: int, label: str) -> None:
+        async def _download_batch(episodes_to_get: list[Episode], max_workers: int, label: str) -> bool:
             sem = asyncio.Semaphore(max_workers)
+            batch_ok = 0
+            batch_fail = 0
+            consecutive_fails = 0
+            aborted_early = False
+
             progress = Progress(
                 SpinnerColumn(),
                 TextColumn("[progress.description]{task.description}"),
@@ -203,14 +208,28 @@ async def run_drama_pipeline(
                 console=console,
             )
 
+            def _status_label() -> str:
+                return f"{label} [green]OK:{batch_ok}[/green] [red]Fail:{batch_fail}[/red]"
+
             async def _worker(ep: Episode, task_id) -> None:
+                nonlocal batch_ok, batch_fail, consecutive_fails, aborted_early
+                if aborted_early:
+                    return
                 dest = ep_dir / f"ep_{ep.index:03d}.mp4"
                 async with sem:
+                    if aborted_early:
+                        return
                     try:
                         if is_valid_video(dest):
                             downloaded_files[ep.index] = (dest, ep.title)
                             failed.pop(ep.index, None)
+                            batch_ok += 1
+                            consecutive_fails = 0
                             return
+
+                        # Clear any stale failed stream URL before retrying
+                        if ep.index in failed and not ep.sources:
+                            ep.stream_url = None
 
                         stream_url, headers = await adapter.resolve_episode_stream(
                             ep, session, preferred_quality=preferred_quality
@@ -218,29 +237,50 @@ async def run_drama_pipeline(
                         await download_episode(stream_url, dest, headers=headers)
                         downloaded_files[ep.index] = (dest, ep.title)
                         failed.pop(ep.index, None)
+                        batch_ok += 1
+                        consecutive_fails = 0
                     except Exception as exc:
-                        failed[ep.index] = (ep, str(exc))
+                        err_msg = str(exc)
+                        failed[ep.index] = (ep, err_msg)
+                        batch_fail += 1
+                        consecutive_fails += 1
+                        progress.console.print(f"[red]x Ep {ep.index} failed:[/red] {err_msg[:220]}")
+                        if batch_ok == 0 and consecutive_fails >= 5 and len(episodes_to_get) > 5:
+                            aborted_early = True
+                            progress.console.print(
+                                "[bold red]Stopped early: first 5 episodes all failed. "
+                                "Check the error above instead of waiting for all episodes.[/bold red]"
+                            )
                     finally:
+                        progress.update(task_id, description=_status_label())
                         progress.advance(task_id)
 
             with progress:
-                task_id = progress.add_task(label, total=len(episodes_to_get))
+                task_id = progress.add_task(_status_label(), total=len(episodes_to_get))
                 if max_workers == 1:
                     for ep in episodes_to_get:
+                        if aborted_early:
+                            break
                         await _worker(ep, task_id)
                         if ep.index in failed:
                             await asyncio.sleep(1.0)
                 else:
                     await asyncio.gather(*(_worker(ep, task_id) for ep in episodes_to_get))
 
-        await _download_batch(
+            if aborted_early:
+                for ep in episodes_to_get:
+                    if ep.index not in downloaded_files and ep.index not in failed:
+                        failed[ep.index] = (ep, "Skipped after 5 consecutive failures")
+            return aborted_early
+
+        stopped_early = await _download_batch(
             selected_episodes,
             max_workers=concurrency,
             label=f"Downloading {len(selected_episodes)} episodes...",
         )
 
-        # Automatic sequential retry pass for any failed episodes
-        if failed:
+        # Automatic sequential retry pass for any failed episodes (skip if batch stopped early with 0 successes)
+        if failed and not stopped_early:
             retry_eps = [failed[idx][0] for idx in sorted(failed)]
             console.print(
                 f"\n[yellow]{len(retry_eps)} episode(s) failed — automatically retrying one-by-one...[/yellow]"
