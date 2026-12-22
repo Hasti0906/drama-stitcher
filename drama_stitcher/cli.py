@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import os
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from . import __version__
 from .adapters import ADAPTERS, Episode, get_adapter
 from .browser import BrowserSession
 from .config import (
+    PROJECT_ROOT,
     add_domain_to_template,
     extract_domain,
     get_output_dir,
@@ -37,9 +39,23 @@ from .config import (
     save_config,
 )
 from .downloader import download_episode, is_valid_video
-from .stitcher import stitch_episodes
+from .history import canonical_series_key, find_in_history, load_history, record_download, save_history
+from .notify import play_batch_done, play_drama_done, play_error_tone
+from .stitcher import StitchReport, stitch_episodes
 
 console = Console()
+DEFAULT_QUEUE_FILE = PROJECT_ROOT / "queue.txt"
+
+
+@dataclass
+class PipelineResult:
+    url: str
+    title: str
+    status: str  # "completed", "partial", "incomplete", "failed", "skipped"
+    episode_range: str = ""
+    quality: str = ""
+    output_path: Path | None = None
+    error: str = ""
 
 
 def _format_duration(seconds: float) -> str:
@@ -47,6 +63,14 @@ def _format_duration(seconds: float) -> str:
     h, rem = divmod(total, 3600)
     m, s = divmod(rem, 60)
     return f"{h}h {m:02d}m {s:02d}s" if h else f"{m}m {s:02d}s"
+
+
+def _format_episode_range(indices: list[int]) -> str:
+    if not indices:
+        return "Ep 0"
+    if len(indices) == 1:
+        return f"Ep {indices[0]}"
+    return f"Ep {indices[0]}-{indices[-1]}"
 
 
 def _parse_episode_range(spec: str, total: int) -> list[int]:
@@ -84,7 +108,9 @@ def _choose_template_interactive(url: str, config: dict[str, Any]) -> str:
             f"URL structure matches template [bold cyan]{tpl}[/bold cyan]."
         )
         if Confirm.ask(f"Use [bold]{tpl}[/bold] template?", default=True):
-            if domain and Confirm.ask(f"Save [bold]{domain}[/bold] to '{tpl}' in sites.json for future runs?", default=True):
+            if domain and Confirm.ask(
+                f"Save [bold]{domain}[/bold] to '{tpl}' in sites.json for future runs?", default=True
+            ):
                 add_domain_to_template(config, tpl, domain)
                 console.print(f"[green]Saved[/green] {domain} -> {tpl}")
             return tpl
@@ -94,13 +120,39 @@ def _choose_template_interactive(url: str, config: dict[str, Any]) -> str:
     for idx, name in enumerate(choices, start=1):
         desc = config.get("templates", {}).get(name, {}).get("description", "Generic fallback sniffer")
         console.print(f"  [cyan][{idx}][/cyan] [bold]{name}[/bold] — {desc}")
-    pick = IntPrompt.ask("Choose a site template", choices=[str(i) for i in range(1, len(choices) + 1)], default=1)
+    pick = IntPrompt.ask(
+        "Choose a site template",
+        choices=[str(i) for i in range(1, len(choices) + 1)],
+        default=1,
+    )
     chosen = choices[pick - 1]
     if domain and chosen in config.get("templates", {}):
         if Confirm.ask(f"Save [bold]{domain}[/bold] under '{chosen}' for future runs?", default=True):
             add_domain_to_template(config, chosen, domain)
             console.print(f"[green]Saved[/green] {domain} -> {chosen}")
     return chosen
+
+
+def _load_urls_from_file(path: Path) -> list[str]:
+    urls: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        cleaned = line.strip()
+        if not cleaned or cleaned.startswith("#"):
+            continue
+        if cleaned.startswith(("http://", "https://")):
+            urls.append(cleaned)
+    return urls
+
+
+def _dedupe_urls(urls: list[str]) -> list[str]:
+    seen: set[str] = set()
+    unique: list[str] = []
+    for u in urls:
+        key = canonical_series_key(u)
+        if key not in seen:
+            seen.add(key)
+            unique.append(u)
+    return unique
 
 
 async def run_drama_pipeline(
@@ -112,7 +164,9 @@ async def run_drama_pipeline(
     delete_episodes_override: bool | None = None,
     visible_browser_override: bool | None = None,
     interactive: bool = True,
-) -> Path | None:
+    batch_mode: bool = False,
+    play_sound: bool = True,
+) -> PipelineResult:
     settings = config["settings"]
     preferred_quality = quality_override or settings.get("preferred_quality", "1080")
     delete_after = (
@@ -127,10 +181,11 @@ async def run_drama_pipeline(
         if visible_browser_override is not None
         else bool(settings.get("visible_browser", False))
     )
+    sound_enabled = play_sound and bool(settings.get("completion_sound", True))
 
     if template_override:
         template_name = template_override
-    elif interactive:
+    elif interactive and not batch_mode:
         template_name = _choose_template_interactive(url, config)
     else:
         tpl, _ = resolve_template(url, config)
@@ -158,8 +213,12 @@ async def run_drama_pipeline(
         )
 
         # Quality & episode selection
-        if interactive and len(series.available_qualities) > 1 and not quality_override:
-            default_q = preferred_quality if preferred_quality in series.available_qualities else series.available_qualities[0]
+        if interactive and not batch_mode and len(series.available_qualities) > 1 and not quality_override:
+            default_q = (
+                preferred_quality
+                if preferred_quality in series.available_qualities
+                else series.available_qualities[0]
+            )
             preferred_quality = Prompt.ask(
                 "Select quality",
                 choices=series.available_qualities,
@@ -168,9 +227,9 @@ async def run_drama_pipeline(
 
         if episode_spec:
             selected_indices = _parse_episode_range(episode_spec, len(series.episodes))
-        elif interactive:
+        elif interactive and not batch_mode:
             ep_input = Prompt.ask(
-                f"Episodes to download [dim](all, or e.g. 1-10)[/dim]",
+                "Episodes to download [dim](all, or e.g. 1-10)[/dim]",
                 default="all",
             )
             selected_indices = _parse_episode_range(ep_input, len(series.episodes))
@@ -180,8 +239,9 @@ async def run_drama_pipeline(
         selected_episodes = [ep for ep in series.episodes if ep.index in selected_indices]
         if not selected_episodes:
             console.print("[red]No episodes selected.[/red]")
-            return None
+            return PipelineResult(url=url, title=series.title, status="skipped", error="No episodes selected")
 
+        ep_range_label = _format_episode_range(selected_indices)
         out_root = get_output_dir(config)
         safe_title = sanitize_filename(series.title)
         series_dir = out_root / safe_title
@@ -279,7 +339,7 @@ async def run_drama_pipeline(
             label=f"Downloading {len(selected_episodes)} episodes...",
         )
 
-        # Automatic sequential retry pass for any failed episodes (skip if batch stopped early with 0 successes)
+        # Automatic sequential retry pass for any failed episodes
         if failed and not stopped_early:
             retry_eps = [failed[idx][0] for idx in sorted(failed)]
             console.print(
@@ -308,12 +368,20 @@ async def run_drama_pipeline(
                 ep, err = failed[idx]
                 console.print(f"  [red]-[/red] Ep {ep.index} ({ep.title}): {err[:180]}")
 
-            if not interactive:
+            if not interactive or batch_mode:
                 console.print(
-                    "[red]Aborting stitch because episodes are missing.[/red] "
-                    "Re-run the same command to resume only the missing episodes."
+                    "[red]Skipping stitch because episodes are missing.[/red] "
+                    "Downloaded clips are kept so you can resume later."
                 )
-                return None
+                if not batch_mode:
+                    play_error_tone(sound_enabled)
+                return PipelineResult(
+                    url=url,
+                    title=series.title,
+                    status="incomplete",
+                    episode_range=ep_range_label,
+                    error=f"Missing {len(failed)} episode(s): {missing_nums[:60]}",
+                )
 
             console.print(
                 "\n  [cyan][1][/cyan] Retry missing episodes now\n"
@@ -333,7 +401,14 @@ async def run_drama_pipeline(
                     f"[yellow]Aborted without stitching.[/yellow] "
                     f"Your {len(downloaded_files)} downloaded episode(s) are safely kept in:\n  {ep_dir}"
                 )
-                return None
+                play_error_tone(sound_enabled)
+                return PipelineResult(
+                    url=url,
+                    title=series.title,
+                    status="incomplete",
+                    episode_range=ep_range_label,
+                    error=f"Aborted with {len(failed)} missing episode(s)",
+                )
             else:
                 allow_partial = True
                 break
@@ -341,25 +416,35 @@ async def run_drama_pipeline(
     ordered_files = [downloaded_files[ep.index] for ep in selected_episodes if ep.index in downloaded_files]
     if not ordered_files:
         console.print("[red]No episodes were downloaded successfully. Aborting stitch.[/red]")
-        return None
+        if not batch_mode:
+            play_error_tone(sound_enabled)
+        return PipelineResult(
+            url=url,
+            title=series.title,
+            status="failed",
+            episode_range=ep_range_label,
+            error="0 episodes downloaded",
+        )
 
     is_incomplete = bool(failed) and allow_partial
-    final_name = f"{safe_title}.mp4"
-    if len(selected_episodes) < len(series.episodes):
-        final_name = f"{safe_title} (Ep {selected_indices[0]}-{selected_indices[-1]}).mp4"
+    # Always include episode range and verified final output quality ({quality} resolved after probing output)
+    name_parts = [safe_title, f"[{ep_range_label}]", "[{quality}]"]
     if is_incomplete:
-        final_name = final_name.replace(".mp4", f" (INCOMPLETE - missing {len(failed)} eps).mp4")
-    final_path = series_dir / final_name
+        name_parts.append(f"[INCOMPLETE - missing {len(failed)} eps]")
+    final_template_path = series_dir / (" ".join(name_parts) + ".mp4")
 
-    with console.status(f"[bold green]Stitching {len(ordered_files)} episodes with FFmpeg...[/bold green]"):
-        out_path, mode, total_dur = stitch_episodes(
+    with console.status(f"[bold green]Auditing & stitching {len(ordered_files)} episodes with FFmpeg...[/bold green]"):
+        report: StitchReport = stitch_episodes(
             ordered_files,
-            final_path,
+            final_template_path,
             series_title=series.title,
             add_chapters=add_chapters,
         )
 
+    out_path = report.output_path
     size_mb = out_path.stat().st_size / (1024 * 1024)
+    bitrate_str = f", {report.final_bitrate_kbps} kbps" if report.final_bitrate_kbps else ""
+
     panel_title = (
         f"Partial Drama Created (Missing {len(failed)} Episode(s))"
         if is_incomplete
@@ -376,12 +461,32 @@ async def run_drama_pipeline(
             f"{header_line}\n"
             f"File: [bold]{out_path}[/bold]\n"
             f"Size: [cyan]{size_mb:.1f} MB[/cyan]   "
-            f"Duration: [cyan]{_format_duration(total_dur)}[/cyan]\n"
-            f"Mode: [magenta]{mode}[/magenta]   "
+            f"Duration: [cyan]{_format_duration(report.duration)}[/cyan]   "
+            f"Range: [cyan]{ep_range_label}[/cyan]\n"
+            f"Source Audit: [magenta]{report.source_quality_summary}[/magenta]\n"
+            f"Final Output: [bold green]{report.final_quality}[/bold green] "
+            f"[dim]({report.final_dimensions}, {report.final_codec}{bitrate_str})[/dim]\n"
+            f"Stitch Mode: [magenta]{report.mode}[/magenta]   "
             f"Chapters: [cyan]{'Yes' if add_chapters else 'No'}[/cyan]",
             title=panel_title,
             border_style=panel_border,
         )
+    )
+
+    # Save to persistent download history
+    record_download(
+        url=url,
+        title=series.title,
+        template=series.template,
+        episode_range=ep_range_label,
+        episode_count=len(ordered_files),
+        total_episodes=len(series.episodes),
+        final_quality=report.final_quality,
+        source_quality_summary=report.source_quality_summary,
+        output_path=out_path,
+        duration_sec=report.duration,
+        size_mb=size_mb,
+        complete=not is_incomplete,
     )
 
     if delete_after and not failed:
@@ -390,13 +495,271 @@ async def run_drama_pipeline(
     elif delete_after and failed:
         console.print("[yellow]Kept temporary episode files because some episodes failed (re-run to resume).[/yellow]")
 
-    if interactive and Confirm.ask("Open output folder in File Explorer?", default=True):
+    play_drama_done(sound_enabled)
+
+    if interactive and not batch_mode and Confirm.ask("Open output folder in File Explorer?", default=True):
         try:
             os.startfile(str(series_dir))  # type: ignore[attr-defined]
         except Exception:
             pass
 
-    return out_path
+    return PipelineResult(
+        url=url,
+        title=series.title,
+        status="partial" if is_incomplete else "completed",
+        episode_range=ep_range_label,
+        quality=report.final_quality,
+        output_path=out_path,
+    )
+
+
+async def run_batch_queue(
+    urls: list[str],
+    config: dict[str, Any],
+    quality_override: str | None = None,
+    delete_episodes_override: bool | None = None,
+    visible_browser_override: bool | None = None,
+    interactive: bool = True,
+) -> list[PipelineResult]:
+    unique_urls = _dedupe_urls(urls)
+    if not unique_urls:
+        console.print("[yellow]No valid URLs in the queue.[/yellow]")
+        return []
+
+    # Check history for duplicates upfront
+    dup_map: dict[str, dict[str, Any]] = {}
+    for u in unique_urls:
+        hit = find_in_history(u)
+        if hit:
+            dup_map[u] = hit
+
+    queue_table = Table(title=f"Batch Queue ({len(unique_urls)} drama(s))", border_style="cyan")
+    queue_table.add_column("#", style="cyan", justify="right")
+    queue_table.add_column("URL", style="white")
+    queue_table.add_column("Template", style="magenta")
+    queue_table.add_column("History", style="yellow")
+
+    resolved_templates: dict[str, str] = {}
+    for i, u in enumerate(unique_urls, start=1):
+        tpl, _ = resolve_template(u, config)
+        resolved_templates[u] = tpl or "unknown"
+        hist_str = (
+            f"Already done ({dup_map[u].get('quality', '?')}, {dup_map[u].get('completed_at', '')})"
+            if u in dup_map
+            else "New"
+        )
+        queue_table.add_row(str(i), u[:75] + ("..." if len(u) > 75 else ""), resolved_templates[u], hist_str)
+
+    console.print()
+    console.print(queue_table)
+
+    # Ask whether to skip duplicates
+    skip_dups = False
+    if dup_map:
+        if interactive:
+            skip_dups = Confirm.ask(
+                f"{len(dup_map)} drama(s) are already in Download History. Skip them?",
+                default=True,
+            )
+        else:
+            skip_dups = True
+
+    active_urls = [u for u in unique_urls if not (skip_dups and u in dup_map)]
+    skipped_results = [
+        PipelineResult(
+            url=u,
+            title=str(dup_map[u].get("title") or u),
+            status="skipped",
+            episode_range=str(dup_map[u].get("episode_range") or ""),
+            quality=str(dup_map[u].get("quality") or ""),
+            error="Already in history",
+        )
+        for u in unique_urls
+        if skip_dups and u in dup_map
+    ]
+
+    if not active_urls:
+        console.print("[green]All queued dramas were already downloaded. Nothing to do![/green]")
+        return skipped_results
+
+    # Resolve any unknown/mirror domains upfront BEFORE starting unattended batch
+    if interactive:
+        for u in active_urls:
+            tpl, reason = resolve_template(u, config)
+            if reason != "domain":
+                console.print(f"\n[cyan]Configuring template for:[/cyan] {u}")
+                resolved_templates[u] = _choose_template_interactive(u, config)
+            else:
+                resolved_templates[u] = tpl or "generic"
+
+        if not quality_override:
+            default_q = str(config["settings"].get("preferred_quality", "1080"))
+            quality_override = Prompt.ask(
+                "Preferred quality for batch",
+                choices=["1080", "720", "540", "auto"],
+                default=default_q,
+            )
+
+        if not Confirm.ask(f"Start downloading {len(active_urls)} drama(s) one by one?", default=True):
+            return skipped_results
+    else:
+        for u in active_urls:
+            tpl, _ = resolve_template(u, config)
+            resolved_templates[u] = tpl or "generic"
+
+    results: list[PipelineResult] = list(skipped_results)
+    for idx, u in enumerate(active_urls, start=1):
+        console.print(
+            Panel.fit(
+                f"[bold cyan]Batch Item {idx} of {len(active_urls)}[/bold cyan]\n{u}",
+                border_style="cyan",
+            )
+        )
+        try:
+            res = await run_drama_pipeline(
+                u,
+                config,
+                template_override=resolved_templates[u],
+                episode_spec="all",
+                quality_override=quality_override,
+                delete_episodes_override=delete_episodes_override,
+                visible_browser_override=visible_browser_override,
+                interactive=False,
+                batch_mode=True,
+                play_sound=True,
+            )
+            results.append(res)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Batch queue interrupted by user.[/yellow]")
+            break
+        except Exception as exc:
+            console.print(f"[bold red]Batch item {idx} failed:[/bold red] {exc}")
+            results.append(PipelineResult(url=u, title=u, status="failed", error=str(exc)[:120]))
+
+    # Final batch summary table
+    summary = Table(title="Batch Queue Summary", border_style="green")
+    summary.add_column("#", style="cyan", justify="right")
+    summary.add_column("Drama", style="bold white")
+    summary.add_column("Status")
+    summary.add_column("Episodes", style="cyan")
+    summary.add_column("Quality", style="magenta")
+    summary.add_column("Details", style="dim")
+
+    ok_count = 0
+    for i, r in enumerate(results, start=1):
+        if r.status == "completed":
+            ok_count += 1
+            st = "[bold green]Completed[/bold green]"
+            detail = r.output_path.name if r.output_path else ""
+        elif r.status == "skipped":
+            st = "[yellow]Skipped[/yellow]"
+            detail = r.error
+        elif r.status == "incomplete":
+            st = "[yellow]Incomplete[/yellow]"
+            detail = r.error
+        else:
+            st = "[bold red]Failed[/bold red]"
+            detail = r.error
+        summary.add_row(str(i), r.title[:45], st, r.episode_range or "-", r.quality or "-", detail[:60])
+
+    console.print()
+    console.print(summary)
+
+    sound_enabled = bool(config["settings"].get("completion_sound", True))
+    if ok_count > 0:
+        play_batch_done(sound_enabled)
+    else:
+        play_error_tone(sound_enabled)
+
+    return results
+
+
+def batch_queue_menu(config: dict[str, Any]) -> None:
+    console.print(
+        "\n  [cyan][1][/cyan] Paste multiple drama links here (one per line)\n"
+        f"  [cyan][2][/cyan] Load links from [bold]{DEFAULT_QUEUE_FILE.name}[/bold]\n"
+        "  [cyan][3][/cyan] Back to main menu\n"
+    )
+    pick = Prompt.ask("Select option", choices=["1", "2", "3"], default="1")
+    if pick == "3":
+        return
+
+    urls: list[str] = []
+    if pick == "1":
+        console.print(
+            "\n[cyan]Paste drama URLs (one per line). Press ENTER on an empty line when finished:[/cyan]"
+        )
+        while True:
+            try:
+                line = input("  URL > ").strip()
+            except EOFError:
+                break
+            if not line:
+                break
+            # Handle accidental space-separated multi-paste on one line
+            for token in line.split():
+                if token.startswith(("http://", "https://")):
+                    urls.append(token.strip())
+    else:
+        if not DEFAULT_QUEUE_FILE.exists():
+            DEFAULT_QUEUE_FILE.write_text(
+                "# Paste one drama URL per line below (lines starting with # are ignored)\n"
+                "# Example:\n"
+                "# https://v2.dramafren.org/?msdb_book=42000031548&msdb_lang=en\n",
+                encoding="utf-8",
+            )
+            console.print(
+                f"[yellow]Created starter queue file:[/yellow] [bold]{DEFAULT_QUEUE_FILE}[/bold]\n"
+                "Add your links there, save the file, and choose this option again."
+            )
+            try:
+                os.startfile(str(DEFAULT_QUEUE_FILE))  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            return
+        urls = _load_urls_from_file(DEFAULT_QUEUE_FILE)
+        if not urls:
+            console.print(f"[yellow]{DEFAULT_QUEUE_FILE} has no URLs yet.[/yellow]")
+            return
+
+    if not urls:
+        console.print("[yellow]No valid URLs entered.[/yellow]")
+        return
+
+    asyncio.run(run_batch_queue(urls, config, interactive=True))
+
+
+def history_menu() -> None:
+    entries = load_history()
+    if not entries:
+        console.print("\n[dim]Download history is empty.[/dim]")
+        return
+
+    table = Table(title=f"Download History ({len(entries)} item(s))", border_style="cyan")
+    table.add_column("#", style="cyan", justify="right")
+    table.add_column("Date", style="dim")
+    table.add_column("Drama", style="bold white")
+    table.add_column("Episodes", style="cyan")
+    table.add_column("Quality", style="magenta")
+    table.add_column("Size", style="green", justify="right")
+    table.add_column("Status")
+
+    for i, e in enumerate(reversed(entries), start=1):
+        st = "[green]Full[/green]" if e.get("complete", True) else "[yellow]Partial[/yellow]"
+        table.add_row(
+            str(i),
+            str(e.get("completed_at") or ""),
+            str(e.get("title") or "")[:42],
+            str(e.get("episode_range") or ""),
+            str(e.get("quality") or ""),
+            f"{e.get('size_mb', 0):.1f} MB",
+            st,
+        )
+    console.print()
+    console.print(table)
+    if Confirm.ask("\nClear download history?", default=False):
+        save_history([])
+        console.print("[green]Download history cleared.[/green]")
 
 
 def manage_sites_menu(config: dict[str, Any]) -> None:
@@ -466,9 +829,14 @@ def settings_menu(config: dict[str, Any]) -> None:
         table.add_row("4", "Output folder", str(get_output_dir(config)))
         table.add_row("5", "Max concurrent downloads", str(s.get("max_concurrent_downloads", 3)))
         table.add_row("6", "Visible browser window (for sites with checks)", "Yes" if s.get("visible_browser") else "No")
+        table.add_row("7", "Completion sound", "Yes" if s.get("completion_sound", True) else "No")
         console.print()
         console.print(table)
-        choice = Prompt.ask("Choose setting to edit (or 'b' to go back)", choices=["1", "2", "3", "4", "5", "6", "b"], default="b")
+        choice = Prompt.ask(
+            "Choose setting to edit (or 'b' to go back)",
+            choices=["1", "2", "3", "4", "5", "6", "7", "b"],
+            default="b",
+        )
         if choice == "b":
             return
         if choice == "1":
@@ -480,9 +848,14 @@ def settings_menu(config: dict[str, Any]) -> None:
         elif choice == "4":
             s["output_dir"] = Prompt.ask("Output folder path", default=str(s.get("output_dir", "output")))
         elif choice == "5":
-            s["max_concurrent_downloads"] = IntPrompt.ask("Max concurrent downloads (1-6)", default=int(s.get("max_concurrent_downloads", 3)))
+            s["max_concurrent_downloads"] = IntPrompt.ask(
+                "Max concurrent downloads (1-6)",
+                default=int(s.get("max_concurrent_downloads", 3)),
+            )
         elif choice == "6":
             s["visible_browser"] = not bool(s.get("visible_browser", False))
+        elif choice == "7":
+            s["completion_sound"] = not bool(s.get("completion_sound", True))
         save_config(config)
         console.print("[green]Settings saved.[/green]")
 
@@ -492,7 +865,7 @@ def interactive_loop() -> None:
     console.print(
         Panel.fit(
             f"[bold cyan]Drama Stitcher[/bold cyan] [dim]v{__version__}[/dim]\n"
-            "[white]Paste a micro-drama URL → Download all episodes → Stitch into one full movie[/white]",
+            "[white]Paste one or many drama URLs -> Download episodes -> Stitch into full movies[/white]",
             border_style="cyan",
         )
     )
@@ -500,28 +873,52 @@ def interactive_loop() -> None:
     while True:
         console.print(
             "\n  [cyan][1][/cyan] Download & Stitch a Drama\n"
-            "  [cyan][2][/cyan] Manage Site Domains (mirrors / blocked URLs)\n"
-            "  [cyan][3][/cyan] Settings\n"
-            "  [cyan][4][/cyan] Exit\n"
+            "  [cyan][2][/cyan] Batch Queue (multiple dramas one by one)\n"
+            "  [cyan][3][/cyan] Manage Site Domains (mirrors / blocked URLs)\n"
+            "  [cyan][4][/cyan] View Download History\n"
+            "  [cyan][5][/cyan] Settings\n"
+            "  [cyan][6][/cyan] Exit\n"
         )
-        choice = Prompt.ask("Select option", choices=["1", "2", "3", "4"], default="1")
-        if choice == "4":
+        choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6"], default="1")
+        if choice == "6":
             console.print("[dim]Goodbye![/dim]")
             return
         elif choice == "2":
-            manage_sites_menu(config)
+            batch_queue_menu(config)
         elif choice == "3":
+            manage_sites_menu(config)
+        elif choice == "4":
+            history_menu()
+        elif choice == "5":
             settings_menu(config)
         elif choice == "1":
             url = Prompt.ask("\nPaste the drama URL").strip()
             if not url:
                 continue
+
+            existing = find_in_history(url)
+            if existing:
+                console.print(
+                    Panel.fit(
+                        f"[bold yellow]Already in Download History![/bold yellow]\n"
+                        f"Title: [bold]{existing.get('title')}[/bold]\n"
+                        f"Range: [cyan]{existing.get('episode_range')}[/cyan]   "
+                        f"Quality: [magenta]{existing.get('quality')}[/magenta]   "
+                        f"Date: [dim]{existing.get('completed_at')}[/dim]\n"
+                        f"File: {existing.get('output_path')}",
+                        border_style="yellow",
+                    )
+                )
+                if not Confirm.ask("Download again anyway?", default=False):
+                    continue
+
             try:
                 asyncio.run(run_drama_pipeline(url, config, interactive=True))
             except KeyboardInterrupt:
                 console.print("\n[yellow]Cancelled by user.[/yellow]")
             except Exception as exc:
                 console.print(f"\n[bold red]Error:[/bold red] {exc}")
+                play_error_tone(bool(config["settings"].get("completion_sound", True)))
 
 
 def main() -> None:
@@ -530,20 +927,44 @@ def main() -> None:
         description="Crawl, download, and losslessly stitch micro-drama episodes into one MP4.",
     )
     parser.add_argument("url", nargs="?", help="Drama series URL to download & stitch")
+    parser.add_argument("--queue", type=Path, help="Path to text file with one drama URL per line")
     parser.add_argument("--template", choices=list(ADAPTERS.keys()), help="Force a specific site template")
     parser.add_argument("--episodes", help="Episode range (e.g. 'all', '1-5', '1,2,3')")
     parser.add_argument("--quality", help="Preferred quality (e.g. '1080', '720', '540')")
     parser.add_argument("--keep-episodes", action="store_true", help="Keep individual episode files after stitching")
     parser.add_argument("--delete-episodes", action="store_true", help="Delete individual episode files after stitching")
     parser.add_argument("--visible", action="store_true", help="Open a visible browser window instead of headless mode")
+    parser.add_argument("--headless", action="store_true", help="Force headless browser mode")
+    parser.add_argument("--no-sound", action="store_true", help="Disable completion sound for this run")
     args = parser.parse_args()
+
+    config = load_config()
+    del_override = False if args.keep_episodes else (True if args.delete_episodes else None)
+    vis_override = True if args.visible else (False if args.headless else None)
+
+    if args.queue:
+        if not args.queue.exists():
+            console.print(f"[red]Queue file not found:[/red] {args.queue}")
+            raise SystemExit(1)
+        urls = _load_urls_from_file(args.queue)
+        if args.no_sound:
+            config["settings"]["completion_sound"] = False
+        asyncio.run(
+            run_batch_queue(
+                urls,
+                config,
+                quality_override=args.quality,
+                delete_episodes_override=del_override,
+                visible_browser_override=vis_override,
+                interactive=False,
+            )
+        )
+        return
 
     if not args.url:
         interactive_loop()
         return
 
-    config = load_config()
-    del_override = False if args.keep_episodes else (True if args.delete_episodes else None)
     asyncio.run(
         run_drama_pipeline(
             args.url,
@@ -552,8 +973,9 @@ def main() -> None:
             episode_spec=args.episodes or "all",
             quality_override=args.quality,
             delete_episodes_override=del_override,
-            visible_browser_override=True if args.visible else None,
+            visible_browser_override=vis_override,
             interactive=False,
+            play_sound=not args.no_sound,
         )
     )
 

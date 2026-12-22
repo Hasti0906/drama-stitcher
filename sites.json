@@ -27,6 +27,7 @@
     "delete_episodes_after_stitch": true,
     "add_chapters": true,
     "max_concurrent_downloads": 3,
-    "visible_browser": true
+    "visible_browser": true,
+    "completion_sound": true
   }
 }

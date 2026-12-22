@@ -1,12 +1,25 @@
-"""Lossless FFmpeg video stitcher with automatic mismatch handling & MP4 chapter markers."""
+"""Lossless FFmpeg video stitcher with dual quality audit & MP4 chapter markers."""
 
 from __future__ import annotations
 
 import json
 import subprocess
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+
+
+def resolution_label(width: int, height: int) -> str:
+    """Return standard resolution tier (e.g. '1080p', '720p', '540p') for vertical or horizontal video."""
+    short_side = min(width, height) if width and height else max(width, height)
+    if short_side <= 0:
+        return "unknown"
+    standard_tiers = [2160, 1440, 1080, 720, 540, 480, 360, 240]
+    for tier in standard_tiers:
+        if abs(short_side - tier) <= 24:
+            return f"{tier}p"
+    return f"{short_side}p"
 
 
 @dataclass
@@ -19,6 +32,28 @@ class ClipInfo:
     height: int
     audio_codec: str
     sample_rate: str
+    bit_rate: int = 0
+
+    @property
+    def quality_label(self) -> str:
+        return resolution_label(self.width, self.height)
+
+    @property
+    def dimensions(self) -> str:
+        return f"{self.width}x{self.height}" if self.width and self.height else "unknown"
+
+
+@dataclass
+class StitchReport:
+    output_path: Path
+    mode: str
+    duration: float
+    source_uniform: bool
+    source_quality_summary: str
+    final_quality: str
+    final_dimensions: str
+    final_codec: str
+    final_bitrate_kbps: int
 
 
 def probe_clip(path: Path, title: str) -> ClipInfo:
@@ -40,7 +75,9 @@ def probe_clip(path: Path, title: str) -> ClipInfo:
     data = json.loads(raw)
     v_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), {})
     a_stream = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), {})
-    duration = float(data.get("format", {}).get("duration") or 0.0)
+    fmt = data.get("format", {})
+    duration = float(fmt.get("duration") or 0.0)
+    bit_rate = int(fmt.get("bit_rate") or v_stream.get("bit_rate") or 0)
     return ClipInfo(
         path=path,
         title=title,
@@ -50,7 +87,20 @@ def probe_clip(path: Path, title: str) -> ClipInfo:
         height=int(v_stream.get("height") or 0),
         audio_codec=str(a_stream.get("codec_name") or ""),
         sample_rate=str(a_stream.get("sample_rate") or ""),
+        bit_rate=bit_rate,
     )
+
+
+def summarize_source_qualities(clips: Sequence[ClipInfo]) -> tuple[bool, str]:
+    """Audit all downloaded source episodes and return (all_same_quality, summary_text)."""
+    if not clips:
+        return True, "none"
+    counts = Counter((c.quality_label, c.dimensions) for c in clips)
+    if len(counts) == 1:
+        (q_label, dims), n = next(iter(counts.items()))
+        return True, f"All {n} eps @ {q_label} ({dims})"
+    parts = [f"{n} @ {q_label} ({dims})" for (q_label, dims), n in counts.most_common()]
+    return False, "Mixed: " + ", ".join(parts)
 
 
 def _escape_ffmetadata(text: str) -> str:
@@ -106,21 +156,25 @@ def stitch_episodes(
     output_file: Path,
     series_title: str,
     add_chapters: bool = True,
-) -> tuple[Path, str, float]:
+) -> StitchReport:
     """Stitch ordered (path, label) clips into `output_file`.
 
-    Returns (output_file, mode_used, total_duration_seconds).
+    If `output_file.name` contains `{quality}`, it is replaced with the verified
+    resolution label of the final stitched file (e.g. `720p`, `1080p`) after
+    probing the final output with ffprobe.
     """
     if not episode_files:
         raise ValueError("No episode files provided for stitching.")
 
     clips = [probe_clip(p, label) for p, label in episode_files]
+    source_uniform, source_summary = summarize_source_qualities(clips)
+
     work_dir = output_file.parent
     work_dir.mkdir(parents=True, exist_ok=True)
 
     concat_list = work_dir / "_concat_list.txt"
     chapters_file = work_dir / "_chapters.txt"
-    tmp_out = output_file.with_name(output_file.stem + ".stitching.mp4")
+    tmp_out = work_dir / "_stitching_output.tmp.mp4"
 
     # Write concat demuxer list (escaped forward slashes work cleanly on Windows ffmpeg)
     concat_lines = []
@@ -142,9 +196,9 @@ def stitch_episodes(
             cmd.extend(["-c", "copy", "-movflags", "+faststart", str(tmp_out)])
             mode = "lossless (stream copy)"
         else:
-            # Normalize mismatched clips to the dominant resolution/codec
-            target_w = clips[0].width or 720
-            target_h = clips[0].height or 1280
+            # Normalize mismatched clips to the dominant resolution across all episodes
+            dim_counts = Counter((c.width, c.height) for c in clips if c.width and c.height)
+            target_w, target_h = dim_counts.most_common(1)[0][0] if dim_counts else (720, 1280)
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
             if add_chapters:
                 cmd.extend(["-i", str(chapters_file), "-map", "0:v", "-map", "0:a?", "-map_metadata", "1"])
@@ -170,18 +224,36 @@ def stitch_episodes(
                     str(tmp_out),
                 ]
             )
-            mode = "re-encoded (normalized mismatched clips)"
+            mode = f"re-encoded (normalized to {target_w}x{target_h})"
 
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg stitching failed ({mode}): {res.stderr[:500]}")
 
+        # Audit the ACTUAL final stitched output file
         final_info = probe_clip(tmp_out, series_title)
         if final_info.duration <= 1.0:
             raise RuntimeError("Stitched video appears empty or corrupt.")
 
-        tmp_out.replace(output_file)
-        return output_file, mode, final_info.duration
+        final_quality = final_info.quality_label
+        final_name = output_file.name.replace("{quality}", final_quality)
+        final_path = work_dir / final_name
+        tmp_out.replace(final_path)
+
+        codec_str = "/".join(p for p in (final_info.video_codec, final_info.audio_codec) if p) or "unknown"
+        bitrate_kbps = int(round(final_info.bit_rate / 1000)) if final_info.bit_rate else 0
+
+        return StitchReport(
+            output_path=final_path,
+            mode=mode,
+            duration=final_info.duration,
+            source_uniform=source_uniform,
+            source_quality_summary=source_summary,
+            final_quality=final_quality,
+            final_dimensions=final_info.dimensions,
+            final_codec=codec_str,
+            final_bitrate_kbps=bitrate_kbps,
+        )
     finally:
         concat_list.unlink(missing_ok=True)
         chapters_file.unlink(missing_ok=True)

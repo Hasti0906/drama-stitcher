@@ -4,7 +4,11 @@ A fast, future-proof Python CLI tool that crawls short-form micro-drama websites
 
 ## Features
 
-- **Simple Interactive CLI** — Paste a drama URL and let it handle discovery, downloading, and stitching.
+- **Simple Interactive CLI** — Paste one drama URL or a whole batch of URLs and let it handle discovery, downloading, and stitching.
+- **Batch Queue Mode** — Paste multiple links directly or load from `queue.txt` to process dramas one by one with a final summary table.
+- **Dual Quality Audit & Smart Filenames** — Audits every downloaded episode AND the final stitched `.mp4` with `ffprobe`, naming outputs like `Drama Title [Ep 1-60] [720p].mp4`.
+- **Download History & Duplicate Protection** — Saves completed runs in `history.json` and warns before re-downloading a drama (even if the website changed to a mirror domain).
+- **Completion Sound** — Plays a subtle Windows chime when a drama or full batch queue finishes (toggleable in Settings).
 - **Lossless FFmpeg Stitching** — Uses stream copy (`-c copy`) when codecs match (stitches 50–60 episodes in seconds), and automatically normalizes/re-encodes if any clip differs.
 - **MP4 Chapter Markers** — Embeds `Episode 1`, `Episode 2`, ... chapters so you can still jump between episodes in VLC or mobile players.
 - **Future-Proof Domain & Mirror Management** — Separates site **templates** (`dramafren`, `dramatip`, `generic`) from **domains** in `sites.json`. If a site moves to a new domain (e.g., `v2.dramafren.org` → `v5.dramafren.su`), URL-structure auto-detection still recognizes it, and you can add/replace domains right from the CLI menu.
@@ -46,6 +50,9 @@ python -m venv .venv
 
 # Download only episodes 1-5 in 720p and keep individual episode files
 .\.venv\Scripts\python.exe -m drama_stitcher "https://v2.dramafren.org/?msdb_book=42000031548&msdb_lang=en" --episodes 1-5 --quality 720 --keep-episodes
+
+# Process a batch queue from a text file (one URL per line)
+.\.venv\Scripts\python.exe -m drama_stitcher --queue queue.txt
 ```
 
 ## Managing Mirror / Blocked Domains
