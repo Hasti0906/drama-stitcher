@@ -144,6 +144,28 @@ def _load_urls_from_file(path: Path) -> list[str]:
     return urls
 
 
+def _remove_url_from_queue_file(path: Path, url: str) -> bool:
+    """Remove `url` (exact or canonical match) from `path`, preserving comments & other lines."""
+    if not path or not path.exists():
+        return False
+    target_raw = url.strip()
+    target_key = canonical_series_key(target_raw)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept: list[str] = []
+    removed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith(("http://", "https://")) and (
+            stripped == target_raw or canonical_series_key(stripped) == target_key
+        ):
+            removed = True
+            continue
+        kept.append(line)
+    if removed:
+        path.write_text("".join(kept), encoding="utf-8")
+    return removed
+
+
 def _dedupe_urls(urls: list[str]) -> list[str]:
     seen: set[str] = set()
     unique: list[str] = []
@@ -520,6 +542,7 @@ async def run_batch_queue(
     delete_episodes_override: bool | None = None,
     visible_browser_override: bool | None = None,
     interactive: bool = True,
+    queue_file: Path | None = None,
 ) -> list[PipelineResult]:
     unique_urls = _dedupe_urls(urls)
     if not unique_urls:
@@ -629,6 +652,14 @@ async def run_batch_queue(
                 play_sound=True,
             )
             results.append(res)
+            if (
+                res.status == "completed"
+                and res.output_path is not None
+                and res.output_path.exists()
+            ):
+                q_path = queue_file or (DEFAULT_QUEUE_FILE if DEFAULT_QUEUE_FILE.exists() else None)
+                if q_path and _remove_url_from_queue_file(q_path, u):
+                    console.print(f"[dim]Removed completed URL from {q_path.name}.[/dim]")
         except KeyboardInterrupt:
             console.print("\n[yellow]Batch queue interrupted by user.[/yellow]")
             break
@@ -685,6 +716,7 @@ def batch_queue_menu(config: dict[str, Any]) -> None:
         return
 
     urls: list[str] = []
+    selected_queue_file: Path | None = None
     if pick == "1":
         console.print(
             "\n[cyan]Paste drama URLs (one per line). Press ENTER on an empty line when finished:[/cyan]"
@@ -717,6 +749,7 @@ def batch_queue_menu(config: dict[str, Any]) -> None:
             except Exception:
                 pass
             return
+        selected_queue_file = DEFAULT_QUEUE_FILE
         urls = _load_urls_from_file(DEFAULT_QUEUE_FILE)
         if not urls:
             console.print(f"[yellow]{DEFAULT_QUEUE_FILE} has no URLs yet.[/yellow]")
@@ -726,7 +759,7 @@ def batch_queue_menu(config: dict[str, Any]) -> None:
         console.print("[yellow]No valid URLs entered.[/yellow]")
         return
 
-    asyncio.run(run_batch_queue(urls, config, interactive=True))
+    asyncio.run(run_batch_queue(urls, config, interactive=True, queue_file=selected_queue_file))
 
 
 def history_menu() -> None:
@@ -957,6 +990,7 @@ def main() -> None:
                 delete_episodes_override=del_override,
                 visible_browser_override=vis_override,
                 interactive=False,
+                queue_file=args.queue,
             )
         )
         return
