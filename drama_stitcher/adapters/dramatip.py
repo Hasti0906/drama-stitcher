@@ -208,27 +208,31 @@ class DramatipAdapter(SiteAdapter):
                     _record(u, {"referer": f"{origin}/"})
 
                 # 2. If not in HTML yet, trigger the Play facade button cleanly via DOM JS
-                #    (avoids clicking on top-level ad/scareware overlays!)
+                #    (retry up to 3 times in case React hydration hasn't attached onClick yet)
                 if not found:
-                    try:
-                        await page.evaluate(
-                            """() => {
-                                // Remove intrusive overlay containers before triggering Play
-                                document.querySelectorAll('#safePopupArea, [class*="__content-block"], iframe[id^="container-"]').forEach(el => el.remove());
-                                const playBtn = document.querySelector('button[aria-label="Play"], button[aria-label*="play" i], .player-stage button');
-                                if (playBtn) playBtn.click();
-                                const v = document.querySelector('video');
-                                if (v) { v.muted = true; v.play().catch(() => {}); }
-                            }"""
-                        )
-                    except Exception:
-                        pass
+                    for attempt in range(3):
+                        if found:
+                            break
+                        if attempt > 0:
+                            await asyncio.sleep(1.0)
+                        try:
+                            await page.evaluate(
+                                """() => {
+                                    document.querySelectorAll('#safePopupArea, [class*="__content-block"], iframe[id^="container-"]').forEach(el => el.remove());
+                                    const playBtn = document.querySelector('button[aria-label="Play"], button[aria-label*="play" i], .player-stage button');
+                                    if (playBtn) playBtn.click();
+                                    const v = document.querySelector('video');
+                                    if (v) { v.muted = true; v.play().catch(() => {}); }
+                                }"""
+                            )
+                        except Exception:
+                            pass
 
-                    # Wait up to 12s for lazy-loaded player chunks + HLS/MP4 request
-                    try:
-                        await asyncio.wait_for(stream_event.wait(), timeout=12.0)
-                    except asyncio.TimeoutError:
-                        pass
+                        try:
+                            await asyncio.wait_for(stream_event.wait(), timeout=4.5)
+                            break
+                        except asyncio.TimeoutError:
+                            pass
 
                 # 3. Secondary check: after Play mounted <video>, try triggering video.play()
                 if not found:
@@ -271,9 +275,13 @@ class DramatipAdapter(SiteAdapter):
 
                 # Prefer HLS master playlist (.m3u8) or MP4
                 m3u8s = [item for item in found if ".m3u8" in item[0].lower()]
-                chosen_url, chosen_headers = m3u8s[0] if m3u8s else found[0]
-                if not chosen_headers:
-                    chosen_headers = {"Referer": f"{origin}/", "Origin": origin}
+                chosen_url, raw_headers = m3u8s[0] if m3u8s else found[0]
+                chosen_headers = dict(raw_headers)
+                # Always ensure Referer & Origin are set (Playwright's req.headers often omits them,
+                # and proxied CDNs like cdn.dramadizilerim.xyz return HTTP 451 without Referer;
+                # downloader.py still falls back to no-Referer automatically if a CDN rejects it.)
+                chosen_headers.setdefault("Referer", f"{origin}/")
+                chosen_headers.setdefault("Origin", origin)
                 episode.stream_url = chosen_url
                 episode.headers = chosen_headers
                 return chosen_url, chosen_headers
