@@ -1,0 +1,32 @@
+{
+  "templates": {
+    "dramafren": {
+      "description": "WordPress moviestream-dramabox sites (e.g. dramafren.org)",
+      "domains": [
+        "v2.dramafren.org",
+        "dramafren.org"
+      ],
+      "url_patterns": [
+        "msdb_book="
+      ]
+    },
+    "dramatip": {
+      "description": "Next.js /series/<slug> micro-drama sites (e.g. dramatip.net)",
+      "domains": [
+        "dramatip.net",
+        "www.dramatip.net"
+      ],
+      "url_patterns": [
+        "/series/"
+      ]
+    }
+  },
+  "settings": {
+    "output_dir": "output",
+    "preferred_quality": "1080",
+    "delete_episodes_after_stitch": true,
+    "add_chapters": true,
+    "max_concurrent_downloads": 3,
+    "visible_browser": false
+  }
+}

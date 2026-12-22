@@ -1,0 +1,21 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Downloaded dramas & temp files
+output/
+*.mp4
+*.mkv
+*.ts
+*.part
+*.ytdl
+
+# Local user settings (optional override)
+settings.local.json
+
+# OS
+Thumbs.db
+.DS_Store
