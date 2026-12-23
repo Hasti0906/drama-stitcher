@@ -317,6 +317,9 @@ class DramatipAdapter(SiteAdapter):
                     _record(req.url, req.headers, verified=False)
 
             async def _on_response(resp) -> None:
+                # Ignore HEAD preflight/prefetch probes (e.g. next-episode preload checks)
+                if resp.request.method.upper() == "HEAD":
+                    return
                 ct = (resp.headers.get("content-type") or "").lower()
                 lower_url = resp.url.lower()
                 is_media_url = any(ext in lower_url for ext in (".m3u8", ".mp4", ".mpd"))
@@ -393,8 +396,25 @@ class DramatipAdapter(SiteAdapter):
                         except asyncio.TimeoutError:
                             pass
 
-                # 3. Secondary check: after Play mounted <video>, try triggering video.play()
-                if not found:
+                # 3. Secondary check: after Play mounted <video>, inspect <video>.src directly
+                #    AND/OR trigger video.play() if needed.
+                #    CRITICAL: For direct-MP4 dramas on dramatip.net, the site prefetches Episode N+1
+                #    with a 200 OK background request at the exact same moment Episode N mounts!
+                #    So whenever <video>.currentSrc is a direct http(s):// URL, ALWAYS trust it
+                #    over background network responses (100% immune to +1 prefetch shifting!).
+                direct_video_src = ""
+                try:
+                    await page.wait_for_selector("video[src]", timeout=2000)
+                except Exception:
+                    pass
+                try:
+                    src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
+                    if src and src.startswith("http") and not _is_expired_signed_url(src):
+                        direct_video_src = src
+                except Exception:
+                    pass
+
+                if not direct_video_src and not found:
                     try:
                         await page.evaluate(
                             """() => {
@@ -405,24 +425,32 @@ class DramatipAdapter(SiteAdapter):
                         await asyncio.wait_for(stream_event.wait(), timeout=6.0)
                     except Exception:
                         pass
-
-                # 4. Final fallback: inspect <video> currentSrc or non-expired unused observed requests
-                if not found:
                     try:
                         src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
-                        if (
-                            src
-                            and src.startswith("http")
-                            and not _is_expired_signed_url(src)
-                            and not _is_already_used_by_other_ep(src)
-                        ):
-                            _record(src, {"referer": f"{origin}/"}, verified=True)
+                        if src and src.startswith("http") and not _is_expired_signed_url(src):
+                            direct_video_src = src
                     except Exception:
                         pass
-                if not found and fallback_requests:
-                    found.append(fallback_requests[-1])
 
-                if not found:
+                # 4. Select the final stream URL (direct <video>.src wins over prefetched network traffic!)
+                chosen_url = ""
+                raw_headers: dict[str, str] = {}
+
+                if direct_video_src and not _is_already_used_by_other_ep(direct_video_src):
+                    chosen_url = direct_video_src
+                    # Reuse headers if we also observed this exact URL in network responses
+                    for u, h in found + fallback_requests:
+                        if _stream_identity(u) == _stream_identity(direct_video_src):
+                            raw_headers = h
+                            break
+                else:
+                    if not found and fallback_requests:
+                        found.append(fallback_requests[-1])
+                    if found:
+                        m3u8s = [item for item in found if ".m3u8" in item[0].lower()]
+                        chosen_url, raw_headers = m3u8s[0] if m3u8s else found[0]
+
+                if not chosen_url:
                     v_info = ""
                     try:
                         v_info = await page.evaluate(
@@ -438,8 +466,6 @@ class DramatipAdapter(SiteAdapter):
                         f"No unique .m3u8/.mp4 stream captured for {episode.title} ({v_info})"
                     )
 
-                m3u8s = [item for item in found if ".m3u8" in item[0].lower()]
-                chosen_url, raw_headers = m3u8s[0] if m3u8s else found[0]
                 chosen_headers = dict(raw_headers)
                 chosen_headers.setdefault("Referer", f"{origin}/")
                 chosen_headers.setdefault("Origin", origin)

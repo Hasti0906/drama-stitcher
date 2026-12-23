@@ -423,57 +423,140 @@ async def run_drama_pipeline(
                 label=f"Retrying {len(retry_eps)} failed episode(s)...",
             )
 
-        # SHA-256 Duplicate Episode Guard: detect any byte-for-byte duplicate episodes & re-download!
-        def _find_duplicate_indices() -> list[tuple[int, int, str]]:
-            hash_owner: dict[str, int] = {}
-            dups: list[tuple[int, int, str]] = []
+        # SHA-256 Duplicate Episode Guard + Trailing Ep-1 Source Padding Auto-Trim
+        def _compute_episode_hashes() -> dict[int, str]:
+            hashes: dict[int, str] = {}
             for ep in selected_episodes:
                 if ep.index not in downloaded_files:
                     continue
                 p, _ = downloaded_files[ep.index]
-                if not p.exists():
+                if p.exists():
+                    hashes[ep.index] = sha256_file(p)
+            return hashes
+
+        def _find_duplicate_indices(hashes: dict[int, str]) -> list[tuple[int, int, str]]:
+            hash_owner: dict[str, int] = {}
+            dups: list[tuple[int, int, str]] = []
+            for ep in selected_episodes:
+                digest = hashes.get(ep.index)
+                if not digest:
                     continue
-                digest = sha256_file(p)
                 if digest in hash_owner:
                     dups.append((ep.index, hash_owner[digest], digest[:12]))
                 else:
                     hash_owner[digest] = ep.index
             return dups
 
+        def _find_trailing_ep1_padding(hashes: dict[int, str]) -> list[int]:
+            """Detect contiguous trailing episodes at the end of the series that are exact copies of Ep 1.
+
+            Sites like DramArchive frequently pad a 36-ep show to 50 eps by repeating Ep 1 on Ep 37..50.
+            """
+            if len(selected_episodes) < 3 or selected_episodes[0].index != 1:
+                return []
+            ep1_hash = hashes.get(1)
+            if not ep1_hash:
+                return []
+            trailing: list[int] = []
+            for ep in reversed(selected_episodes[1:]):
+                if hashes.get(ep.index) == ep1_hash:
+                    trailing.append(ep.index)
+                else:
+                    break
+            return sorted(trailing)
+
         if not failed and len(downloaded_files) > 1:
-            dup_pairs = _find_duplicate_indices()
+            ep_hashes = _compute_episode_hashes()
+            dup_pairs = _find_duplicate_indices(ep_hashes)
             if dup_pairs:
                 ep_lookup = {ep.index: ep for ep in selected_episodes}
-                dup_eps: list[Episode] = []
-                for dup_idx, orig_idx, short_hash in dup_pairs:
-                    proc_log.log(
-                        f"DUPLICATE_DETECTED | Ep {dup_idx:03d} identical to Ep {orig_idx:03d} (sha256={short_hash}) -> re-downloading"
-                    )
-                    console.print(
-                        f"[yellow]Duplicate detected:[/yellow] Ep {dup_idx} matched Ep {orig_idx} — re-downloading Ep {dup_idx}..."
-                    )
-                    dup_path, _ = downloaded_files.pop(dup_idx)
-                    dup_path.unlink(missing_ok=True)
-                    ep_obj = ep_lookup[dup_idx]
-                    ep_obj.stream_url = None
+
+                # Step A: Check for trailing Ep-1 source padding (verify the first trailing ep once!)
+                trailing_pad = _find_trailing_ep1_padding(ep_hashes)
+                trimmed_pad: list[int] = []
+                if trailing_pad:
+                    # Re-download just the first trailing dummy ep once to confirm it's genuinely source padding
+                    probe_idx = trailing_pad[0]
+                    probe_path, _ = downloaded_files.pop(probe_idx)
+                    probe_path.unlink(missing_ok=True)
+                    probe_ep = ep_lookup[probe_idx]
+                    probe_ep.stream_url = None
                     if hasattr(adapter, "forget_episode_stream"):
-                        adapter.forget_episode_stream(dup_idx)  # type: ignore[attr-defined]
-                    dup_eps.append(ep_obj)
+                        adapter.forget_episode_stream(probe_idx)  # type: ignore[attr-defined]
+                    await _download_batch(
+                        [probe_ep],
+                        max_workers=1,
+                        label=f"Verifying trailing Ep {probe_idx} (suspected Ep-1 source padding)...",
+                    )
+                    ep_hashes = _compute_episode_hashes()
+                    if ep_hashes.get(probe_idx) == ep_hashes.get(1):
+                        # Confirmed source-side trailing Ep-1 padding! Trim all contiguous trailing copies.
+                        trimmed_pad = _find_trailing_ep1_padding(ep_hashes)
+                        pad_range = _format_episode_range(trimmed_pad)
+                        for idx in trimmed_pad:
+                            if idx in downloaded_files:
+                                p_dup, _ = downloaded_files.pop(idx)
+                                p_dup.unlink(missing_ok=True)
+                            failed.pop(idx, None)
+                        selected_episodes = [ep for ep in selected_episodes if ep.index not in trimmed_pad]
+                        selected_indices = [ep.index for ep in selected_episodes]
+                        ep_range_label = _format_episode_range(selected_indices)
+                        proc_log.log(
+                            f"SOURCE_PADDING_TRIMMED | Trimmed trailing Ep 1 duplicate(s): {pad_range} "
+                            f"-> stitching real {ep_range_label}"
+                        )
+                        console.print(
+                            Panel.fit(
+                                f"[bold yellow]Source Padding Auto-Trimmed[/bold yellow]\n"
+                                f"Trailing episode(s) [cyan]{pad_range}[/cyan] on [magenta]{series.template}[/magenta] "
+                                f"were exact duplicates of Episode 1.\n"
+                                f"Dropped dummy padding and stitching real episodes: [bold green]{ep_range_label}[/bold green].",
+                                border_style="yellow",
+                            )
+                        )
+                        # Recompute remaining duplicates after trimming trailing padding
+                        dup_pairs = _find_duplicate_indices(ep_hashes)
+                    else:
+                        # Re-download gave a real different episode! Recompute duplicates normally.
+                        dup_pairs = _find_duplicate_indices(ep_hashes)
 
-                await _download_batch(
-                    dup_eps,
-                    max_workers=1,
-                    label=f"Re-downloading {len(dup_eps)} duplicate episode(s)...",
-                )
+                # Step B: Re-download any remaining non-padding duplicate episodes
+                if dup_pairs:
+                    dup_eps: list[Episode] = []
+                    for dup_idx, orig_idx, short_hash in dup_pairs:
+                        if dup_idx not in downloaded_files:
+                            continue
+                        proc_log.log(
+                            f"DUPLICATE_DETECTED | Ep {dup_idx:03d} identical to Ep {orig_idx:03d} (sha256={short_hash}) -> re-downloading"
+                        )
+                        console.print(
+                            f"[yellow]Duplicate detected:[/yellow] Ep {dup_idx} matched Ep {orig_idx} — re-downloading Ep {dup_idx}..."
+                        )
+                        dup_path, _ = downloaded_files.pop(dup_idx)
+                        dup_path.unlink(missing_ok=True)
+                        ep_obj = ep_lookup[dup_idx]
+                        ep_obj.stream_url = None
+                        if hasattr(adapter, "forget_episode_stream"):
+                            adapter.forget_episode_stream(dup_idx)  # type: ignore[attr-defined]
+                        dup_eps.append(ep_obj)
 
-                # Re-check after re-download; fail any episodes that are STILL identical!
-                remaining_dups = _find_duplicate_indices()
-                for dup_idx, orig_idx, short_hash in remaining_dups:
-                    msg = f"Duplicate video file: Ep {dup_idx} is byte-for-byte identical to Ep {orig_idx} (sha256={short_hash})"
-                    proc_log.log(f"DUPLICATE_PERSISTED | {msg}")
-                    dup_path, _ = downloaded_files.pop(dup_idx)
-                    dup_path.unlink(missing_ok=True)
-                    failed[dup_idx] = (ep_lookup[dup_idx], msg)
+                    if dup_eps:
+                        await _download_batch(
+                            dup_eps,
+                            max_workers=1,
+                            label=f"Re-downloading {len(dup_eps)} duplicate episode(s)...",
+                        )
+
+                    # Re-check after re-download; fail any episodes that are STILL identical!
+                    ep_hashes = _compute_episode_hashes()
+                    remaining_dups = _find_duplicate_indices(ep_hashes)
+                    for dup_idx, orig_idx, short_hash in remaining_dups:
+                        msg = f"Duplicate video file: Ep {dup_idx} is byte-for-byte identical to Ep {orig_idx} (sha256={short_hash})"
+                        proc_log.log(f"DUPLICATE_PERSISTED | {msg}")
+                        if dup_idx in downloaded_files:
+                            dup_path, _ = downloaded_files.pop(dup_idx)
+                            dup_path.unlink(missing_ok=True)
+                        failed[dup_idx] = (ep_lookup[dup_idx], msg)
 
         # Strict completeness check before stitching
         allow_partial = False
