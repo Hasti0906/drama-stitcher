@@ -17,6 +17,7 @@ output/
 settings.local.json
 history.json
 queue.txt
+redownload_affected.txt
 logs/
 *.log
 .browser_profile/
