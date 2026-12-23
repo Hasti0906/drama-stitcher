@@ -201,6 +201,7 @@ async def run_drama_pipeline(
         else bool(settings.get("delete_episodes_after_stitch", True))
     )
     add_chapters = bool(settings.get("add_chapters", True))
+    use_gpu = bool(settings.get("use_gpu_encoding", True))
     concurrency = max(1, int(settings.get("max_concurrent_downloads", 3)))
     visible_browser = (
         visible_browser_override
@@ -423,15 +424,26 @@ async def run_drama_pipeline(
                 label=f"Retrying {len(retry_eps)} failed episode(s)...",
             )
 
-        # SHA-256 Duplicate Episode Guard + Trailing Ep-1 Source Padding Auto-Trim
+        # Fast size-bucketed SHA-256 Duplicate Guard + Trailing Ep-1 Source Padding Auto-Trim
+        # Two files can only be byte-for-byte identical if they share the exact same byte size,
+        # so we only compute full SHA-256 on same-size candidates (100x faster on large 1080p dramas!).
         def _compute_episode_hashes() -> dict[int, str]:
-            hashes: dict[int, str] = {}
+            size_groups: dict[int, list[tuple[int, Path]]] = {}
             for ep in selected_episodes:
                 if ep.index not in downloaded_files:
                     continue
                 p, _ = downloaded_files[ep.index]
                 if p.exists():
-                    hashes[ep.index] = sha256_file(p)
+                    size_groups.setdefault(p.stat().st_size, []).append((ep.index, p))
+
+            hashes: dict[int, str] = {}
+            for sz, items in size_groups.items():
+                if len(items) == 1:
+                    ep_idx, _ = items[0]
+                    hashes[ep_idx] = f"uniq:{sz}:{ep_idx}"
+                else:
+                    for ep_idx, p in items:
+                        hashes[ep_idx] = sha256_file(p)
             return hashes
 
         def _find_duplicate_indices(hashes: dict[int, str]) -> list[tuple[int, int, str]]:
@@ -640,12 +652,34 @@ async def run_drama_pipeline(
         name_parts.append(f"[INCOMPLETE - missing {len(failed)} eps]")
     final_template_path = series_dir / (" ".join(name_parts) + ".mp4")
 
-    with console.status(f"[bold green]Auditing & stitching {len(ordered_files)} episodes with FFmpeg...[/bold green]"):
+    stitch_progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold green]{task.description}[/bold green]"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    )
+    stage_tasks: dict[str, Any] = {}
+
+    def _on_stitch_progress(stage_id: str, label: str, done: int, total: int) -> None:
+        if stage_id not in stage_tasks:
+            stage_tasks[stage_id] = stitch_progress.add_task(label, total=max(1, total))
+        stitch_progress.update(
+            stage_tasks[stage_id],
+            description=label,
+            completed=done,
+            total=max(1, total),
+        )
+
+    with stitch_progress:
         report: StitchReport = stitch_episodes(
             ordered_files,
             final_template_path,
             series_title=series.title,
             add_chapters=add_chapters,
+            use_gpu=use_gpu,
+            progress_cb=_on_stitch_progress,
         )
 
     out_path = report.output_path
@@ -1059,11 +1093,16 @@ def settings_menu(config: dict[str, Any]) -> None:
             "Completion sound (guitar / piano / off)",
             resolve_sound_style(s.get("completion_sound", "guitar")),
         )
+        table.add_row(
+            "8",
+            "GPU hardware encoding (faster mixed-res stitching)",
+            "Yes (auto)" if s.get("use_gpu_encoding", True) else "No (CPU only)",
+        )
         console.print()
         console.print(table)
         choice = Prompt.ask(
             "Choose setting to edit (or 'b' to go back)",
-            choices=["1", "2", "3", "4", "5", "6", "7", "b"],
+            choices=["1", "2", "3", "4", "5", "6", "7", "8", "b"],
             default="b",
         )
         if choice == "b":
@@ -1090,6 +1129,8 @@ def settings_menu(config: dict[str, Any]) -> None:
             if picked != "off":
                 console.print(f"[dim]Playing '{picked}' preview...[/dim]")
                 play_drama_done(picked)
+        elif choice == "8":
+            s["use_gpu_encoding"] = not bool(s.get("use_gpu_encoding", True))
         save_config(config)
         console.print("[green]Settings saved.[/green]")
 

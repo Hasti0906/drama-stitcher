@@ -49,6 +49,7 @@
     "add_chapters": true,
     "max_concurrent_downloads": 3,
     "visible_browser": true,
-    "completion_sound": "guitar"
+    "completion_sound": "guitar",
+    "use_gpu_encoding": true
   }
 }

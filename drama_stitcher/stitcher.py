@@ -1,14 +1,73 @@
-"""Lossless FFmpeg video stitcher with dual quality audit & MP4 chapter markers."""
+"""Lossless & GPU-accelerated FFmpeg video stitcher with dual quality audit & MP4 chapters."""
 
 from __future__ import annotations
 
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 import json
+from pathlib import Path
 import shutil
 import subprocess
-from collections import Counter
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Sequence
+from typing import Callable, Optional, Sequence
+
+# Callback signature: (stage_id, label, completed, total)
+ProgressCallback = Callable[[str, str, int, int], None]
+
+_CACHED_ENCODER: tuple[str, str, list[str]] | None = None
+
+
+def detect_video_encoder(use_gpu: bool = True) -> tuple[str, str, list[str]]:
+    """Probe the fastest working H.264 encoder on this machine (cached once per run).
+
+    Returns (ffmpeg_codec, display_label, quality_args).
+    Priority: NVIDIA NVENC -> Intel QuickSync -> AMD AMF -> Windows MediaFoundation -> CPU libx264.
+    """
+    global _CACHED_ENCODER
+    if not use_gpu:
+        return ("libx264", "CPU: libx264", ["-preset", "veryfast", "-crf", "20"])
+    if _CACHED_ENCODER is not None:
+        return _CACHED_ENCODER
+
+    candidates: list[tuple[str, str, list[str]]] = [
+        ("h264_nvenc", "GPU: NVIDIA NVENC", ["-preset", "p4", "-cq", "21", "-b:v", "0"]),
+        ("h264_qsv", "GPU: Intel QuickSync", ["-preset", "veryfast", "-global_quality", "22"]),
+        ("h264_amf", "GPU: AMD AMF", ["-quality", "balanced", "-rc", "cqp", "-qp_i", "21", "-qp_p", "22"]),
+        ("h264_mf", "GPU: Windows MF", ["-rate_control", "quality", "-quality", "78"]),
+    ]
+    for codec, label, args in candidates:
+        try:
+            res = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=640x360:d=0.2",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:v",
+                    codec,
+                    *args,
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if res.returncode == 0:
+                _CACHED_ENCODER = (codec, label, args)
+                return _CACHED_ENCODER
+        except Exception:
+            continue
+
+    _CACHED_ENCODER = ("libx264", "CPU: libx264", ["-preset", "veryfast", "-crf", "20"])
+    return _CACHED_ENCODER
 
 
 def resolution_label(width: int, height: int) -> str:
@@ -152,23 +211,98 @@ def _can_stream_copy(clips: Sequence[ClipInfo]) -> bool:
     )
 
 
+def _normalize_single_clip(
+    clip: ClipInfo,
+    norm_path: Path,
+    target_w: int,
+    target_h: int,
+    codec: str,
+    codec_args: list[str],
+) -> None:
+    vf = (
+        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+    )
+
+    def _build_cmd(v_codec: str, v_args: list[str]) -> list[str]:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(clip.path)]
+        if not clip.audio_codec:
+            cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-shortest"])
+        cmd.extend(
+            [
+                "-vf",
+                vf,
+                "-r",
+                "30",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                v_codec,
+                *v_args,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "44100",
+                "-ac",
+                "2",
+                "-f",
+                "mpegts",
+                str(norm_path),
+            ]
+        )
+        return cmd
+
+    res = subprocess.run(_build_cmd(codec, codec_args), capture_output=True, text=True)
+    if res.returncode != 0 and codec != "libx264":
+        # Safe per-clip fallback to CPU libx264 if GPU encoder rejects an unusual clip
+        res = subprocess.run(
+            _build_cmd("libx264", ["-preset", "veryfast", "-crf", "20"]),
+            capture_output=True,
+            text=True,
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg normalization failed on {clip.path.name}: {res.stderr[:400]}")
+
+
 def stitch_episodes(
     episode_files: Sequence[tuple[Path, str]],
     output_file: Path,
     series_title: str,
     add_chapters: bool = True,
+    use_gpu: bool = True,
+    progress_cb: Optional[ProgressCallback] = None,
 ) -> StitchReport:
     """Stitch ordered (path, label) clips into `output_file`.
 
-    If `output_file.name` contains `{quality}`, it is replaced with the verified
-    resolution label of the final stitched file (e.g. `720p`, `1080p`) after
-    probing the final output with ffprobe.
+    Reports live stage progress via `progress_cb(stage_id, label, done, total)` so the CLI
+    can show exact progress during probing, GPU normalization, and final MP4 muxing.
     """
     if not episode_files:
         raise ValueError("No episode files provided for stitching.")
 
-    clips = [probe_clip(p, label) for p, label in episode_files]
-    source_uniform, source_summary = summarize_source_qualities(clips)
+    total_eps = len(episode_files)
+
+    # Stage 1: Parallel ffprobe audit of all downloaded episodes
+    if progress_cb:
+        progress_cb("probe", f"Probing {total_eps} episodes...", 0, total_eps)
+    clips: list[ClipInfo | None] = [None] * total_eps
+    probed = 0
+    with ThreadPoolExecutor(max_workers=min(6, total_eps)) as pool:
+        fut_map = {
+            pool.submit(probe_clip, p, label): idx
+            for idx, (p, label) in enumerate(episode_files)
+        }
+        for fut in as_completed(fut_map):
+            idx = fut_map[fut]
+            clips[idx] = fut.result()
+            probed += 1
+            if progress_cb:
+                progress_cb("probe", f"Probing {total_eps} episodes...", probed, total_eps)
+
+    ordered_clips = [c for c in clips if c is not None]
+    source_uniform, source_summary = summarize_source_qualities(ordered_clips)
 
     work_dir = output_file.parent
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -179,15 +313,17 @@ def stitch_episodes(
     tmp_out = work_dir / "_stitching_output.tmp.mp4"
 
     if add_chapters:
-        _write_chapters_file(clips, chapters_file, series_title)
+        _write_chapters_file(ordered_clips, chapters_file, series_title)
 
-    stream_copy = _can_stream_copy(clips)
+    stream_copy = _can_stream_copy(ordered_clips)
 
     try:
         if stream_copy:
+            if progress_cb:
+                progress_cb("mux", f"Stitching {total_eps} episodes (lossless stream copy)...", 0, 1)
             concat_lines = [
                 f"file '{c.path.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
-                for c in clips
+                for c in ordered_clips
             ]
             concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
@@ -197,55 +333,44 @@ def stitch_episodes(
             cmd.extend(["-c", "copy", "-movflags", "+faststart", str(tmp_out)])
             mode = "lossless (stream copy)"
         else:
-            # Normalize each clip independently into uniform MPEG-TS before concat so mismatched
-            # resolutions / H.264 extradata (e.g. 1078x1920 vs 1080x1920) never cause NAL corruption.
-            dim_counts = Counter((c.width, c.height) for c in clips if c.width and c.height)
+            # Stage 2: Normalize mismatched clips independently (GPU-accelerated when available!)
+            dim_counts = Counter((c.width, c.height) for c in ordered_clips if c.width and c.height)
             target_w, target_h = dim_counts.most_common(1)[0][0] if dim_counts else (720, 1280)
-            # Ensure even dimensions for yuv420p H.264
             target_w = target_w + (target_w % 2)
             target_h = target_h + (target_h % 2)
 
+            codec, enc_label, enc_args = detect_video_encoder(use_gpu=use_gpu)
+            norm_workers = 2 if codec != "libx264" else 1
+            norm_label = f"Normalizing [{enc_label} -> {target_w}x{target_h}]..."
+
+            if progress_cb:
+                progress_cb("normalize", norm_label, 0, total_eps)
+
             norm_dir.mkdir(parents=True, exist_ok=True)
-            norm_paths: list[Path] = []
-            for idx, c in enumerate(clips, start=1):
-                norm_path = norm_dir / f"clip_{idx:04d}.ts"
-                norm_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(c.path)]
-                if not c.audio_codec:
-                    norm_cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-shortest"])
-                norm_cmd.extend(
-                    [
-                        "-vf",
-                        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                        "-r",
-                        "30",
-                        "-pix_fmt",
-                        "yuv420p",
-                        "-c:v",
-                        "libx264",
-                        "-preset",
-                        "veryfast",
-                        "-crf",
-                        "20",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "128k",
-                        "-ar",
-                        "44100",
-                        "-ac",
-                        "2",
-                        "-f",
-                        "mpegts",
-                        str(norm_path),
-                    ]
-                )
-                nres = subprocess.run(norm_cmd, capture_output=True, text=True)
-                if nres.returncode != 0:
-                    raise RuntimeError(
-                        f"FFmpeg normalization failed on {c.path.name}: {nres.stderr[:400]}"
+            norm_paths: list[Path] = [norm_dir / f"clip_{i:04d}.ts" for i in range(1, total_eps + 1)]
+
+            done_norm = 0
+            with ThreadPoolExecutor(max_workers=norm_workers) as pool:
+                futs = [
+                    pool.submit(
+                        _normalize_single_clip,
+                        ordered_clips[i],
+                        norm_paths[i],
+                        target_w,
+                        target_h,
+                        codec,
+                        enc_args,
                     )
-                norm_paths.append(norm_path)
+                    for i in range(total_eps)
+                ]
+                for fut in as_completed(futs):
+                    fut.result()
+                    done_norm += 1
+                    if progress_cb:
+                        progress_cb("normalize", norm_label, done_norm, total_eps)
+
+            if progress_cb:
+                progress_cb("mux", "Muxing final MP4 + chapters...", 0, 1)
 
             concat_lines = [
                 f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
@@ -257,11 +382,14 @@ def stitch_episodes(
             if add_chapters:
                 cmd.extend(["-i", str(chapters_file), "-map", "0", "-map_metadata", "1"])
             cmd.extend(["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp_out)])
-            mode = f"re-encoded (normalized to {target_w}x{target_h})"
+            mode = f"re-encoded via {enc_label} ({target_w}x{target_h})"
 
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             raise RuntimeError(f"FFmpeg stitching failed ({mode}): {res.stderr[:500]}")
+
+        if progress_cb:
+            progress_cb("mux", "Verifying final MP4 output...", 1, 1)
 
         # Audit the ACTUAL final stitched output file
         final_info = probe_clip(tmp_out, series_title)

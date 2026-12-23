@@ -42,6 +42,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_concurrent_downloads": 3,
         "visible_browser": False,
         "completion_sound": "guitar",
+        "use_gpu_encoding": True,
     },
 }
 
