@@ -1,35 +1,55 @@
-"""Gentle Windows completion sound alerts (zero external dependencies)."""
+"""Warm acoustic guitar & felt piano completion chimes using Windows PlaySound (.wav)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 
-def _play_tones(tones: list[tuple[int, int]]) -> None:
+from .config import PROJECT_ROOT
+
+SOUNDS_DIR: Path = PROJECT_ROOT / "assets" / "sounds"
+VALID_SOUND_STYLES = ("guitar", "piano", "off")
+
+
+def _play_wav(filename: str) -> None:
+    wav_path = SOUNDS_DIR / filename
+    if not wav_path.exists():
+        return
     try:
         import winsound
 
-        for freq, dur_ms in tones:
-            winsound.Beep(freq, dur_ms)
+        winsound.PlaySound(str(wav_path), winsound.SND_FILENAME)
     except Exception:
-        # Silently ignore on systems without audio / non-Windows
         pass
 
 
-def play_drama_done(enabled: bool = True) -> None:
-    """Pleasant rising chime when a single drama finishes stitching."""
-    if not enabled:
+def resolve_sound_style(config_or_flag: bool | str) -> str:
+    """Support both legacy boolean `completion_sound` and new style strings ('guitar', 'piano', 'off')."""
+    if isinstance(config_or_flag, bool):
+        return "guitar" if config_or_flag else "off"
+    s = str(config_or_flag or "guitar").strip().lower()
+    if s in ("false", "0", "no", "none", "off"):
+        return "off"
+    if s in ("piano", "guitar"):
+        return s
+    return "guitar"
+
+
+def play_drama_done(style: bool | str = "guitar") -> None:
+    chosen = resolve_sound_style(style)
+    if chosen == "off":
         return
-    _play_tones([(523, 100), (659, 100), (784, 170)])
+    _play_wav(f"{chosen}_drama_done.wav")
 
 
-def play_batch_done(enabled: bool = True) -> None:
-    """Celebratory 4-note chime when a full batch queue finishes."""
-    if not enabled:
+def play_batch_done(style: bool | str = "guitar") -> None:
+    chosen = resolve_sound_style(style)
+    if chosen == "off":
         return
-    _play_tones([(523, 95), (659, 95), (784, 95), (1047, 240)])
+    _play_wav(f"{chosen}_batch_done.wav")
 
 
-def play_error_tone(enabled: bool = True) -> None:
-    """Short soft low tone when a run stops with errors."""
-    if not enabled:
+def play_error_tone(style: bool | str = "guitar") -> None:
+    chosen = resolve_sound_style(style)
+    if chosen == "off":
         return
-    _play_tones([(330, 130), (262, 180)])
+    _play_wav(f"{chosen}_error.wav")

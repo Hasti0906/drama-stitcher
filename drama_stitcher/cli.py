@@ -43,7 +43,7 @@ from .config import (
 from .downloader import DRMProtectedError, detect_drm, download_episode, get_media_duration, is_valid_video
 from .history import canonical_series_key, find_in_history, load_history, record_download, save_history
 from .logger import ProcessLogger, sha256_file
-from .notify import play_batch_done, play_drama_done, play_error_tone
+from .notify import play_batch_done, play_drama_done, play_error_tone, resolve_sound_style
 from .search import SearchHit, search_all_sites
 from .stitcher import StitchReport, stitch_episodes
 
@@ -207,7 +207,11 @@ async def run_drama_pipeline(
         if visible_browser_override is not None
         else bool(settings.get("visible_browser", False))
     )
-    sound_enabled = play_sound and bool(settings.get("completion_sound", True))
+    sound_style = (
+        resolve_sound_style(settings.get("completion_sound", "guitar"))
+        if play_sound
+        else "off"
+    )
 
     if template_override:
         template_name = template_override
@@ -494,7 +498,7 @@ async def run_drama_pipeline(
                     "Downloaded clips are kept so you can resume later."
                 )
                 if not batch_mode:
-                    play_error_tone(sound_enabled)
+                    play_error_tone(sound_style)
                 return PipelineResult(
                     url=url,
                     title=series.title,
@@ -521,7 +525,7 @@ async def run_drama_pipeline(
                     f"[yellow]Aborted without stitching.[/yellow] "
                     f"Your {len(downloaded_files)} downloaded episode(s) are safely kept in:\n  {ep_dir}"
                 )
-                play_error_tone(sound_enabled)
+                play_error_tone(sound_style)
                 return PipelineResult(
                     url=url,
                     title=series.title,
@@ -537,7 +541,7 @@ async def run_drama_pipeline(
     if not ordered_files:
         console.print("[red]No episodes were downloaded successfully. Aborting stitch.[/red]")
         if not batch_mode:
-            play_error_tone(sound_enabled)
+            play_error_tone(sound_style)
         return PipelineResult(
             url=url,
             title=series.title,
@@ -622,7 +626,7 @@ async def run_drama_pipeline(
     elif delete_after and failed:
         console.print("[yellow]Kept temporary episode files because some episodes failed (re-run to resume).[/yellow]")
 
-    play_drama_done(sound_enabled)
+    play_drama_done(sound_style)
 
     if interactive and not batch_mode and Confirm.ask("Open output folder in File Explorer?", default=True):
         try:
@@ -801,11 +805,11 @@ async def run_batch_queue(
     console.print()
     console.print(summary)
 
-    sound_enabled = bool(config["settings"].get("completion_sound", True))
+    sound_style = resolve_sound_style(config["settings"].get("completion_sound", "guitar"))
     if ok_count > 0:
-        play_batch_done(sound_enabled)
+        play_batch_done(sound_style)
     else:
-        play_error_tone(sound_enabled)
+        play_error_tone(sound_style)
 
     return results
 
@@ -967,7 +971,11 @@ def settings_menu(config: dict[str, Any]) -> None:
         table.add_row("4", "Output folder", str(get_output_dir(config)))
         table.add_row("5", "Max concurrent downloads", str(s.get("max_concurrent_downloads", 3)))
         table.add_row("6", "Visible browser window (for sites with checks)", "Yes" if s.get("visible_browser") else "No")
-        table.add_row("7", "Completion sound", "Yes" if s.get("completion_sound", True) else "No")
+        table.add_row(
+            "7",
+            "Completion sound (guitar / piano / off)",
+            resolve_sound_style(s.get("completion_sound", "guitar")),
+        )
         console.print()
         console.print(table)
         choice = Prompt.ask(
@@ -993,7 +1001,12 @@ def settings_menu(config: dict[str, Any]) -> None:
         elif choice == "6":
             s["visible_browser"] = not bool(s.get("visible_browser", False))
         elif choice == "7":
-            s["completion_sound"] = not bool(s.get("completion_sound", True))
+            cur_sound = resolve_sound_style(s.get("completion_sound", "guitar"))
+            picked = Prompt.ask("Completion sound style", choices=["guitar", "piano", "off"], default=cur_sound)
+            s["completion_sound"] = picked
+            if picked != "off":
+                console.print(f"[dim]Playing '{picked}' preview...[/dim]")
+                play_drama_done(picked)
         save_config(config)
         console.print("[green]Settings saved.[/green]")
 
@@ -1092,7 +1105,7 @@ def search_menu(
             console.print("\n[yellow]Cancelled by user.[/yellow]")
         except Exception as exc:
             console.print(f"\n[bold red]Error:[/bold red] {exc}")
-            play_error_tone(bool(config["settings"].get("completion_sound", True)))
+            play_error_tone(resolve_sound_style(config["settings"].get("completion_sound", "guitar")))
     elif action == "2":
         if _append_url_to_queue_file(DEFAULT_QUEUE_FILE, chosen.url):
             console.print(f"[green]Added to {DEFAULT_QUEUE_FILE.name}![/green]")
@@ -1165,11 +1178,11 @@ def interactive_loop() -> None:
                 console.print("\n[yellow]Cancelled by user.[/yellow]")
             except DRMProtectedError as drm_exc:
                 console.print(f"\n[bold red]DRM Protected:[/bold red] {drm_exc}")
-                play_error_tone(bool(config["settings"].get("completion_sound", True)))
+                play_error_tone(resolve_sound_style(config["settings"].get("completion_sound", "guitar")))
                 failed_title = drm_exc.series_title or _guess_title_from_url(url)
             except Exception as exc:
                 console.print(f"\n[bold red]Error:[/bold red] {exc}")
-                play_error_tone(bool(config["settings"].get("completion_sound", True)))
+                play_error_tone(resolve_sound_style(config["settings"].get("completion_sound", "guitar")))
                 failed_title = _guess_title_from_url(url)
 
             if failed_title and Confirm.ask(

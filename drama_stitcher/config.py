@@ -41,7 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "add_chapters": True,
         "max_concurrent_downloads": 3,
         "visible_browser": False,
-        "completion_sound": True,
+        "completion_sound": "guitar",
     },
 }
 
