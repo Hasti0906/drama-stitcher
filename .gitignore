@@ -13,10 +13,12 @@ output/
 *.part
 *.ytdl
 
-# Local user settings, history, batch queue & persistent browser profile
+# Local user settings, history, logs, batch queue & persistent browser profile
 settings.local.json
 history.json
 queue.txt
+logs/
+*.log
 .browser_profile/
 
 # OS

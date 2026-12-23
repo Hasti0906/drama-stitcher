@@ -40,8 +40,9 @@ from .config import (
     sanitize_filename,
     save_config,
 )
-from .downloader import DRMProtectedError, detect_drm, download_episode, is_valid_video
+from .downloader import DRMProtectedError, detect_drm, download_episode, get_media_duration, is_valid_video
 from .history import canonical_series_key, find_in_history, load_history, record_download, save_history
+from .logger import ProcessLogger, sha256_file
 from .notify import play_batch_done, play_drama_done, play_error_tone
 from .search import SearchHit, search_all_sites
 from .stitcher import StitchReport, stitch_episodes
@@ -277,6 +278,12 @@ async def run_drama_pipeline(
         ep_dir = series_dir / "episodes"
         ep_dir.mkdir(parents=True, exist_ok=True)
 
+        proc_log = ProcessLogger(series_dir)
+        proc_log.log(
+            f"START | title={series.title} | template={series.template} | "
+            f"range={ep_range_label} ({len(selected_episodes)} eps) | url={url}"
+        )
+
         # Download episodes (resolve stream right before downloading to avoid token expiry)
         downloaded_files: dict[int, tuple[Path, str]] = {}
         failed: dict[int, tuple[Episode, str]] = {}
@@ -319,11 +326,18 @@ async def run_drama_pipeline(
                             failed.pop(ep.index, None)
                             batch_ok += 1
                             consecutive_fails = 0
+                            dur = get_media_duration(dest)
+                            sz = dest.stat().st_size / (1024 * 1024)
+                            proc_log.log(
+                                f"Ep {ep.index:03d} | RESUMED | dur={dur:.2f}s | size={sz:.2f}MB | sha256={sha256_file(dest)[:12]}"
+                            )
                             return
 
                         # Clear any stale failed stream URL before retrying
                         if ep.index in failed and not ep.sources:
                             ep.stream_url = None
+                            if hasattr(adapter, "forget_episode_stream"):
+                                adapter.forget_episode_stream(ep.index)  # type: ignore[attr-defined]
 
                         stream_url, headers = await adapter.resolve_episode_stream(
                             ep, session, preferred_quality=preferred_quality
@@ -338,20 +352,29 @@ async def run_drama_pipeline(
                         failed.pop(ep.index, None)
                         batch_ok += 1
                         consecutive_fails = 0
+                        dur = get_media_duration(dest)
+                        sz = dest.stat().st_size / (1024 * 1024)
+                        proc_log.log(
+                            f"Ep {ep.index:03d} | OK | dur={dur:.2f}s | size={sz:.2f}MB | "
+                            f"sha256={sha256_file(dest)[:12]} | stream={stream_url}"
+                        )
                     except DRMProtectedError as drm_exc:
                         err_msg = str(drm_exc)
                         failed[ep.index] = (ep, err_msg)
                         batch_fail += 1
                         aborted_early = True
+                        proc_log.log(f"Ep {ep.index:03d} | DRM | {err_msg}")
                         progress.console.print(f"[bold red]DRM Detected on Ep {ep.index}:[/bold red] {err_msg}")
                     except Exception as exc:
                         err_msg = str(exc)
                         failed[ep.index] = (ep, err_msg)
                         batch_fail += 1
                         consecutive_fails += 1
+                        proc_log.log(f"Ep {ep.index:03d} | FAIL | {err_msg}")
                         progress.console.print(f"[red]x Ep {ep.index} failed:[/red] {err_msg[:220]}")
                         if batch_ok == 0 and consecutive_fails >= 5 and len(episodes_to_get) > 5:
                             aborted_early = True
+                            proc_log.log("ABORT_EARLY | First 5 episodes all failed.")
                             progress.console.print(
                                 "[bold red]Stopped early: first 5 episodes all failed. "
                                 "Check the error above instead of waiting for all episodes.[/bold red]"
@@ -395,6 +418,58 @@ async def run_drama_pipeline(
                 max_workers=1,
                 label=f"Retrying {len(retry_eps)} failed episode(s)...",
             )
+
+        # SHA-256 Duplicate Episode Guard: detect any byte-for-byte duplicate episodes & re-download!
+        def _find_duplicate_indices() -> list[tuple[int, int, str]]:
+            hash_owner: dict[str, int] = {}
+            dups: list[tuple[int, int, str]] = []
+            for ep in selected_episodes:
+                if ep.index not in downloaded_files:
+                    continue
+                p, _ = downloaded_files[ep.index]
+                if not p.exists():
+                    continue
+                digest = sha256_file(p)
+                if digest in hash_owner:
+                    dups.append((ep.index, hash_owner[digest], digest[:12]))
+                else:
+                    hash_owner[digest] = ep.index
+            return dups
+
+        if not failed and len(downloaded_files) > 1:
+            dup_pairs = _find_duplicate_indices()
+            if dup_pairs:
+                ep_lookup = {ep.index: ep for ep in selected_episodes}
+                dup_eps: list[Episode] = []
+                for dup_idx, orig_idx, short_hash in dup_pairs:
+                    proc_log.log(
+                        f"DUPLICATE_DETECTED | Ep {dup_idx:03d} identical to Ep {orig_idx:03d} (sha256={short_hash}) -> re-downloading"
+                    )
+                    console.print(
+                        f"[yellow]Duplicate detected:[/yellow] Ep {dup_idx} matched Ep {orig_idx} — re-downloading Ep {dup_idx}..."
+                    )
+                    dup_path, _ = downloaded_files.pop(dup_idx)
+                    dup_path.unlink(missing_ok=True)
+                    ep_obj = ep_lookup[dup_idx]
+                    ep_obj.stream_url = None
+                    if hasattr(adapter, "forget_episode_stream"):
+                        adapter.forget_episode_stream(dup_idx)  # type: ignore[attr-defined]
+                    dup_eps.append(ep_obj)
+
+                await _download_batch(
+                    dup_eps,
+                    max_workers=1,
+                    label=f"Re-downloading {len(dup_eps)} duplicate episode(s)...",
+                )
+
+                # Re-check after re-download; fail any episodes that are STILL identical!
+                remaining_dups = _find_duplicate_indices()
+                for dup_idx, orig_idx, short_hash in remaining_dups:
+                    msg = f"Duplicate video file: Ep {dup_idx} is byte-for-byte identical to Ep {orig_idx} (sha256={short_hash})"
+                    proc_log.log(f"DUPLICATE_PERSISTED | {msg}")
+                    dup_path, _ = downloaded_files.pop(dup_idx)
+                    dup_path.unlink(missing_ok=True)
+                    failed[dup_idx] = (ep_lookup[dup_idx], msg)
 
         # Strict completeness check before stitching
         allow_partial = False
@@ -501,6 +576,12 @@ async def run_drama_pipeline(
         if is_incomplete
         else f"[bold green]Done! All {len(ordered_files)}/{len(selected_episodes)} episodes stitched.[/bold green]"
     )
+    proc_log.log(
+        f"STITCH_DONE | file={out_path.name} | eps={len(ordered_files)}/{len(selected_episodes)} | "
+        f"dur={report.duration:.1f}s | size={size_mb:.1f}MB | source={report.source_quality_summary} | "
+        f"final={report.final_quality} ({report.final_dimensions}, {report.final_codec}) | mode={report.mode}"
+    )
+
     console.print(
         Panel.fit(
             f"{header_line}\n"
@@ -512,7 +593,8 @@ async def run_drama_pipeline(
             f"Final Output: [bold green]{report.final_quality}[/bold green] "
             f"[dim]({report.final_dimensions}, {report.final_codec}{bitrate_str})[/dim]\n"
             f"Stitch Mode: [magenta]{report.mode}[/magenta]   "
-            f"Chapters: [cyan]{'Yes' if add_chapters else 'No'}[/cyan]",
+            f"Chapters: [cyan]{'Yes' if add_chapters else 'No'}[/cyan]\n"
+            f"Process Log: [dim]{proc_log.series_log_path}[/dim]",
             title=panel_title,
             border_style=panel_border,
         )

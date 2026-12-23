@@ -7,7 +7,7 @@ import json
 import re
 import time
 from typing import Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from playwright.async_api import Page
 
@@ -26,6 +26,23 @@ def _normalize_series_url(url: str) -> str:
     parsed = urlparse(url.strip())
     clean_path = re.sub(r"/episode-\d+/?$", "", parsed.path.rstrip("/"))
     return f"{parsed.scheme}://{parsed.netloc}{clean_path}"
+
+
+def _stream_identity(url: str) -> str:
+    """Canonical identity (host + path) for duplicate stream detection across signed tokens.
+
+    Unwraps proxy query parameters like `?url=https%3A%2F%2F...` (e.g. hls-proxy-*.b-cdn.net)
+    so different episodes served through the same proxy host have distinct identities!
+    """
+    p = urlparse(url.strip())
+    qs = parse_qs(p.query)
+    for key in ("url", "u", "src"):
+        if key in qs and qs[key]:
+            inner = unquote(qs[key][0]).strip()
+            if inner.startswith(("http://", "https://")):
+                ip = urlparse(inner)
+                return f"{(ip.hostname or '').lower()}{ip.path}"
+    return f"{(p.hostname or '').lower()}{p.path}"
 
 
 def _unescape_rsc(text: str) -> str:
@@ -78,11 +95,35 @@ class DramatipAdapter(SiteAdapter):
     def __init__(self) -> None:
         self._page_lock = asyncio.Lock()
         self._shared_page: Optional[Page] = None
+        # Track every stream identity already assigned to another episode in this series
+        # so episode N can NEVER accidentally capture episode N-1's leftover stream!
+        self._used_streams: dict[str, int] = {}
 
     async def _get_page(self, session: BrowserSession, host: str) -> Page:
         if self._shared_page is None or self._shared_page.is_closed():
             self._shared_page = await session.new_clean_page(allowed_host=host)
         return self._shared_page
+
+    async def _reset_page_playback(self, page: Page) -> None:
+        """Stop any playing <video> / MSE player and unload to about:blank before loading the next episode.
+
+        This guarantees zero leftover 206/HLS network traffic from the previous episode can
+        bleed into the next episode's response listener!
+        """
+        try:
+            await page.evaluate(
+                """() => {
+                    document.querySelectorAll('video').forEach(v => {
+                        try { v.pause(); v.removeAttribute('src'); v.load(); v.remove(); } catch {}
+                    });
+                }"""
+            )
+        except Exception:
+            pass
+        try:
+            await page.goto("about:blank", wait_until="load", timeout=10_000)
+        except Exception:
+            pass
 
     async def _goto_with_503_retry(self, page: Page, target_url: str, max_retries: int = 3) -> None:
         """Navigate to `target_url` and automatically back off on dramatip HTTP 503 rate limits."""
@@ -111,6 +152,8 @@ class DramatipAdapter(SiteAdapter):
         parsed = urlparse(series_url)
         host = (parsed.hostname or "").lower()
         origin = f"{parsed.scheme}://{parsed.netloc}"
+
+        self._used_streams.clear()
 
         async with self._page_lock:
             page = await self._get_page(session, host)
@@ -188,6 +231,9 @@ class DramatipAdapter(SiteAdapter):
                         ep_nums.append(int(m.group(1)))
                 total_episodes = max(ep_nums) if ep_nums else 1
 
+            # Unload the series page before episode fetching starts
+            await self._reset_page_playback(page)
+
             episodes = [
                 Episode(
                     index=i,
@@ -206,24 +252,40 @@ class DramatipAdapter(SiteAdapter):
                 available_qualities=["auto"],
             )
 
+    def forget_episode_stream(self, episode_index: int) -> None:
+        """Remove a previously recorded stream identity if an episode is being re-fetched."""
+        to_del = [k for k, ep_i in self._used_streams.items() if ep_i == episode_index]
+        for k in to_del:
+            del self._used_streams[k]
+
     async def resolve_episode_stream(
-        self, episode: Episode, session: BrowserSession, preferred_quality: str = "1080"
+        self, episode: Episode, session: Optional[BrowserSession], preferred_quality: str = "1080"
     ) -> tuple[str, dict[str, str]]:
+        assert session is not None
         if episode.stream_url:
             return episode.stream_url, episode.headers
 
         parsed = urlparse(episode.page_url)
         host = (parsed.hostname or "").lower()
         origin = f"{parsed.scheme}://{parsed.netloc}"
+        expected_suffix = f"/episode-{episode.index}"
 
-        # Serialize browser navigation on ONE reusable tab: avoids tab spam, caches JS chunks,
-        # prevents Cloudflare multi-tab throttling, and still allows concurrent downloads!
         async with self._page_lock:
             page = await self._get_page(session, host)
+
+            # CRITICAL: Always stop & unload the previous episode BEFORE attaching network listeners
+            # so leftover 206/HLS chunks from Episode N-1 can NEVER contaminate Episode N!
+            await self._reset_page_playback(page)
 
             found: list[tuple[str, dict[str, str]]] = []
             fallback_requests: list[tuple[str, dict[str, str]]] = []
             stream_event = asyncio.Event()
+            nav_ready = False
+
+            def _is_already_used_by_other_ep(u: str) -> bool:
+                ident = _stream_identity(u)
+                owner = self._used_streams.get(ident)
+                return owner is not None and owner != episode.index
 
             def _extract_hdrs(req_headers: Optional[dict[str, str]]) -> dict[str, str]:
                 hdrs: dict[str, str] = {}
@@ -234,10 +296,14 @@ class DramatipAdapter(SiteAdapter):
                 return hdrs
 
             def _record(u: str, req_headers: Optional[dict[str, str]] = None, verified: bool = True) -> None:
+                if not nav_ready:
+                    return
                 lower = u.lower()
                 if any(skip in lower for skip in ("doubleclick", "googlesyndication", "adservice", "popads")):
                     return
                 if _is_expired_signed_url(u):
+                    return
+                if _is_already_used_by_other_ep(u):
                     return
                 target = found if verified else fallback_requests
                 if not any(u == existing[0] for existing in target):
@@ -248,7 +314,6 @@ class DramatipAdapter(SiteAdapter):
             def _on_request(req) -> None:
                 lower = req.url.lower()
                 if any(ext in lower for ext in (".m3u8", ".mp4", ".mpd")):
-                    # Keep as unverified fallback only — wait for 2xx response to avoid 403/expired URLs!
                     _record(req.url, req.headers, verified=False)
 
             async def _on_response(resp) -> None:
@@ -258,33 +323,47 @@ class DramatipAdapter(SiteAdapter):
                 is_media_ct = "mpegurl" in ct or "video/mp4" in ct or "dash+xml" in ct
 
                 if is_media_url or is_media_ct:
-                    # Only accept successful (200/206) stream responses; ignore 403/404 expired URLs
-                    # so the player's automatic fallback/refresh request gets captured instead!
                     if 200 <= resp.status < 300:
                         _record(resp.url, resp.request.headers, verified=True)
                 elif ("application/json" in ct or "text/x-component" in ct) and host in resp.url:
-                    try:
-                        txt = await resp.text()
-                        for u in _extract_stream_urls_from_text(txt):
-                            _record(u, {"referer": f"{origin}/"}, verified=True)
-                    except Exception:
-                        pass
+                    # Only parse RSC/JSON belonging to THIS episode URL (never prefetched next-episode RSC!)
+                    if expected_suffix in resp.url or "/api/" in resp.url:
+                        try:
+                            txt = await resp.text()
+                            for u in _extract_stream_urls_from_text(txt):
+                                _record(u, {"referer": f"{origin}/"}, verified=True)
+                        except Exception:
+                            pass
 
             page.on("request", _on_request)
             page.on("response", _on_response)
 
             try:
+                nav_ready = True
                 await self._goto_with_503_retry(page, episode.page_url)
                 await session.strip_overlays(page)
                 await session.wait_for_human_if_needed(page, host)
 
-                # 1. Fast check: scan full unescaped HTML / Next.js RSC flight payload
-                html = await page.content()
-                for u in _extract_stream_urls_from_text(html):
-                    _record(u, {"referer": f"{origin}/"})
+                # Confirm we actually landed on this episode's page (not redirected back to ep 1)
+                cur_url = page.url.rstrip("/")
+                if "/episode-" in cur_url and not cur_url.endswith(expected_suffix):
+                    raise RuntimeError(
+                        f"Page navigated to {cur_url} instead of expected {expected_suffix}."
+                    )
 
-                # 2. If not in HTML yet, trigger the Play facade button cleanly via DOM JS
-                #    (retry up to 3 times in case React hydration hasn't attached onClick yet)
+                # 1. Fast check: scan full unescaped HTML / Next.js RSC flight payload
+                #    Only trust HTML extraction when it returns a SINGLE unique unused URL
+                #    (if multiple URLs exist in HTML, let Play click reveal the active episode's URL!)
+                html_candidates = [
+                    u for u in _extract_stream_urls_from_text(await page.content())
+                    if not _is_already_used_by_other_ep(u)
+                ]
+                if len(html_candidates) == 1:
+                    _record(html_candidates[0], {"referer": f"{origin}/"}, verified=True)
+
+                # 2. Trigger the Play facade button cleanly via DOM JS
+                #    CRITICAL: NEVER match generic `.player-stage button` — once <video> mounts,
+                #    the first button inside .player-stage is "Previous Episode", which navigates backwards!
                 if not found:
                     for attempt in range(3):
                         if found:
@@ -295,10 +374,14 @@ class DramatipAdapter(SiteAdapter):
                             await page.evaluate(
                                 """() => {
                                     document.querySelectorAll('#safePopupArea, [class*="__content-block"], iframe[id^="container-"]').forEach(el => el.remove());
-                                    const playBtn = document.querySelector('button[aria-label="Play"], button[aria-label*="play" i], .player-stage button');
-                                    if (playBtn) playBtn.click();
                                     const v = document.querySelector('video');
-                                    if (v) { v.muted = true; v.play().catch(() => {}); }
+                                    if (v) {
+                                        v.muted = true;
+                                        v.play().catch(() => {});
+                                        return;
+                                    }
+                                    const playBtn = document.querySelector('button[aria-label="Play"]');
+                                    if (playBtn) playBtn.click();
                                 }"""
                             )
                         except Exception:
@@ -323,44 +406,47 @@ class DramatipAdapter(SiteAdapter):
                     except Exception:
                         pass
 
-                # 4. Final fallback: inspect <video> currentSrc or non-expired observed requests
+                # 4. Final fallback: inspect <video> currentSrc or non-expired unused observed requests
                 if not found:
                     try:
                         src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
-                        if src and src.startswith("http") and not _is_expired_signed_url(src):
+                        if (
+                            src
+                            and src.startswith("http")
+                            and not _is_expired_signed_url(src)
+                            and not _is_already_used_by_other_ep(src)
+                        ):
                             _record(src, {"referer": f"{origin}/"}, verified=True)
                     except Exception:
                         pass
                 if not found and fallback_requests:
-                    # Prefer the LAST observed non-expired request (player error-recovery URLs come last)
                     found.append(fallback_requests[-1])
 
                 if not found:
-                    # Capture diagnostic info so the user sees WHY it failed
                     v_info = ""
                     try:
                         v_info = await page.evaluate(
                             """() => {
                                 const v = document.querySelector('video');
                                 const b = document.querySelector('button[aria-label="Play"]');
-                                return `title=${document.title} | video=${v ? v.src : 'none'} | playBtn=${Boolean(b)}`;
+                                return `url=${location.pathname} | video=${v ? v.src : 'none'} | playBtn=${Boolean(b)}`;
                             }"""
                         )
                     except Exception:
                         pass
                     raise RuntimeError(
-                        f"No .m3u8/.mp4 stream captured for {episode.title} ({v_info})"
+                        f"No unique .m3u8/.mp4 stream captured for {episode.title} ({v_info})"
                     )
 
-                # Prefer HLS master playlist (.m3u8) or MP4
                 m3u8s = [item for item in found if ".m3u8" in item[0].lower()]
                 chosen_url, raw_headers = m3u8s[0] if m3u8s else found[0]
                 chosen_headers = dict(raw_headers)
-                # Always ensure Referer & Origin are set (Playwright's req.headers often omits them,
-                # and proxied CDNs like cdn.dramadizilerim.xyz return HTTP 451 without Referer;
-                # downloader.py still falls back to no-Referer automatically if a CDN rejects it.)
                 chosen_headers.setdefault("Referer", f"{origin}/")
                 chosen_headers.setdefault("Origin", origin)
+
+                # Record stream identity so no later episode can ever accidentally reuse it
+                self._used_streams[_stream_identity(chosen_url)] = episode.index
+
                 episode.stream_url = chosen_url
                 episode.headers = chosen_headers
                 return chosen_url, chosen_headers
@@ -370,3 +456,5 @@ class DramatipAdapter(SiteAdapter):
                     page.remove_listener("response", _on_response)
                 except Exception:
                     pass
+                # Stop playback immediately so it doesn't keep buffering in the background!
+                await self._reset_page_playback(page)
