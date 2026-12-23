@@ -5,7 +5,8 @@ A fast, future-proof Python CLI tool that crawls short-form micro-drama websites
 ## Features
 
 - **Simple Interactive CLI** — Paste one drama URL or a whole batch of URLs and let it handle discovery, downloading, and stitching.
-- **Batch Queue Mode** — Paste multiple links directly or load from `queue.txt` to process dramas one by one with a final summary table.
+- **Multi-Site Title Search & Auto-Backup** — Search a drama title across `dramarchive.com`, `v2.dramafren.org`, and `chartdrama.com` simultaneously from the CLI (`[3] Search Dramas Across All Sites` or `--search "title"`), and automatically offer backup searches when a drama fails or is DRM-protected.
+- **Batch Queue Mode** — Paste multiple links directly or load from `queue.txt` to process dramas one by one, automatically removing completed URLs from `queue.txt` and printing a final summary table.
 - **Dual Quality Audit & Smart Filenames** — Audits every downloaded episode AND the final stitched `.mp4` with `ffprobe`, naming outputs like `Drama Title [Ep 1-60] [720p].mp4`.
 - **Download History & Duplicate Protection** — Saves completed runs in `history.json` and warns before re-downloading a drama (even if the website changed to a mirror domain).
 - **Completion Sound** — Plays a subtle Windows chime when a drama or full batch queue finishes (toggleable in Settings).
@@ -20,7 +21,9 @@ A fast, future-proof Python CLI tool that crawls short-form micro-drama websites
 | Template | Example URL | Delivery |
 | :--- | :--- | :--- |
 | `dramafren` | `https://v2.dramafren.org/?msdb_book=...&msdb_lang=en` | Direct MP4 (`1080p` / `720p` / `540p`) |
-| `dramatip` | `https://dramatip.net/series/<slug>` | HLS (`.m3u8`) / Stream interception |
+| `dramatip` | `https://dramatip.net/series/<slug>` | HLS (`.m3u8`) / MP4 via Playwright (with 503 backoff & upfront DRM check) |
+| `dramarchive` | `https://dramarchive.com/series/<slug>` | Pure HTTP/JSON API (zero browser!) — MP4 & HLS |
+| `chartdrama` | `https://chartdrama.com/d/<id>/<slug>` | Pure HTTP/JSON API (zero browser!) — HLS `.m3u8` |
 | `generic` | Any compatible streaming page | Automatic `.m3u8` / `.mp4` sniffer |
 
 ## Requirements
@@ -53,6 +56,9 @@ python -m venv .venv
 
 # Process a batch queue from a text file (one URL per line)
 .\.venv\Scripts\python.exe -m drama_stitcher --queue queue.txt
+
+# Search for a drama title across all supported websites
+.\.venv\Scripts\python.exe -m drama_stitcher --search "Husky"
 ```
 
 ## Managing Mirror / Blocked Domains

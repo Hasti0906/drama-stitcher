@@ -16,7 +16,11 @@ from .browser import DEFAULT_USER_AGENT
 
 
 class DRMProtectedError(RuntimeError):
-    """Raised when a downloaded video file uses DRM / proprietary frame encryption."""
+    """Raised when a downloaded video file or source uses DRM / proprietary frame encryption."""
+
+    def __init__(self, message: str, series_title: str = "") -> None:
+        super().__init__(message)
+        self.series_title = series_title
 
 
 def detect_drm(file_path: Path) -> str | None:
@@ -262,9 +266,11 @@ async def download_episode(
     stream_url: str,
     dest: Path,
     headers: Optional[dict[str, str]] = None,
+    stream_type: str = "auto",
 ) -> Path:
     """Auto-dispatch between HLS (.m3u8) and direct MP4 download."""
+    st = (stream_type or "auto").lower()
     lower = stream_url.lower()
-    if ".m3u8" in lower or ".mpd" in lower or "manifest" in lower:
+    if st == "hls" or (st == "auto" and (".m3u8" in lower or ".mpd" in lower or "manifest" in lower)):
         return await download_hls_stream(stream_url, dest, headers=headers)
     return await download_direct_mp4(stream_url, dest, headers=headers)

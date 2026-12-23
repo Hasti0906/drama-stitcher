@@ -1,13 +1,17 @@
 """Site adapter registry."""
 
 from .base import Episode, SeriesInfo, SiteAdapter
+from .chartdrama import ChartdramaAdapter
 from .dramafren import DramafrenAdapter
+from .dramarchive import DramarchiveAdapter
 from .dramatip import DramatipAdapter
 from .generic import GenericAdapter
 
 ADAPTERS: dict[str, type[SiteAdapter]] = {
     "dramafren": DramafrenAdapter,
     "dramatip": DramatipAdapter,
+    "dramarchive": DramarchiveAdapter,
+    "chartdrama": ChartdramaAdapter,
     "generic": GenericAdapter,
 }
 

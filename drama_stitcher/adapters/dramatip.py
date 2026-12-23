@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse
 from playwright.async_api import Page
 
 from ..browser import BrowserSession
+from ..downloader import DRMProtectedError
 from .base import Episode, SeriesInfo, SiteAdapter
 
 _STREAM_RE = re.compile(
@@ -83,9 +84,29 @@ class DramatipAdapter(SiteAdapter):
             self._shared_page = await session.new_clean_page(allowed_host=host)
         return self._shared_page
 
+    async def _goto_with_503_retry(self, page: Page, target_url: str, max_retries: int = 3) -> None:
+        """Navigate to `target_url` and automatically back off on dramatip HTTP 503 rate limits."""
+        for attempt in range(max_retries + 1):
+            resp = await page.goto(target_url, wait_until="load", timeout=45_000)
+            status = resp.status if resp else 200
+            if status == 503 or status == 429:
+                wait_sec = 12
+                try:
+                    body_txt = await page.inner_text("body")
+                    m = re.search(r"try again in\s+(\d+)\s+second", body_txt, re.I)
+                    if m:
+                        wait_sec = min(max(int(m.group(1)) + 2, 5), 30)
+                except Exception:
+                    pass
+                if attempt < max_retries:
+                    await asyncio.sleep(wait_sec)
+                    continue
+            return
+
     async def fetch_series(
-        self, url: str, session: BrowserSession, preferred_quality: str = "1080"
+        self, url: str, session: Optional[BrowserSession], preferred_quality: str = "1080"
     ) -> SeriesInfo:
+        assert session is not None
         series_url = _normalize_series_url(url)
         parsed = urlparse(series_url)
         host = (parsed.hostname or "").lower()
@@ -93,7 +114,7 @@ class DramatipAdapter(SiteAdapter):
 
         async with self._page_lock:
             page = await self._get_page(session, host)
-            await page.goto(series_url, wait_until="load", timeout=45_000)
+            await self._goto_with_503_retry(page, series_url)
             await session.strip_overlays(page)
             await asyncio.sleep(1.5)
             await session.wait_for_human_if_needed(page, host)
@@ -136,6 +157,23 @@ class DramatipAdapter(SiteAdapter):
                     pass
             if not title:
                 title = (await page.title()).split("|")[0].split("—")[0].strip() or "Drama"
+
+            # Upfront StoreEl DRM check: StoreEl streams on dramatip.net use Aliyun Private Encryption DRM
+            try:
+                source_hrefs = await page.eval_on_selector_all(
+                    'a[href*="/source/"]',
+                    "els => els.map(a => (a.getAttribute('href') || '').toLowerCase())",
+                )
+                if any("/source/storeel" in h for h in source_hrefs):
+                    raise DRMProtectedError(
+                        f"'{title}' is sourced from StoreEl on {host} (Aliyun Private Encryption DRM) "
+                        "and cannot be downloaded from this site. Try searching DramArchive or ChartDrama!",
+                        series_title=title,
+                    )
+            except DRMProtectedError:
+                raise
+            except Exception:
+                pass
 
             # Fallback episode count from DOM links
             if total_episodes <= 0:
@@ -236,7 +274,7 @@ class DramatipAdapter(SiteAdapter):
             page.on("response", _on_response)
 
             try:
-                await page.goto(episode.page_url, wait_until="load", timeout=45_000)
+                await self._goto_with_503_retry(page, episode.page_url)
                 await session.strip_overlays(page)
                 await session.wait_for_human_if_needed(page, host)
 

@@ -19,6 +19,27 @@
       "url_patterns": [
         "/series/"
       ]
+    },
+    "dramarchive": {
+      "description": "DramArchive free micro-drama archive (dramarchive.com)",
+      "domains": [
+        "dramarchive.com",
+        "www.dramarchive.com"
+      ],
+      "url_patterns": [
+        "/watch/"
+      ]
+    },
+    "chartdrama": {
+      "description": "ChartDrama / FindDrama JSON-API catalog (chartdrama.com)",
+      "domains": [
+        "chartdrama.com",
+        "www.chartdrama.com"
+      ],
+      "url_patterns": [
+        "/d/",
+        "/p/"
+      ]
     }
   },
   "settings": {

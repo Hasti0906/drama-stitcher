@@ -26,7 +26,17 @@ def canonical_series_key(url: str) -> str:
         lang = qs.get("msdb_lang", ["en"])[0].strip().lower()
         return f"msdb_book:{book}:{lang}"
 
-    # dramatip / Next.js /series/<slug>(/episode-N)
+    # chartdrama: /d/<id>/<slug> or /p/<id>/<slug>?ep=N
+    m_cd = re.search(r"/(?:d|p)/([^/?#]+/[^/?#]+)", parsed.path, re.IGNORECASE)
+    if m_cd:
+        return f"chartdrama:{m_cd.group(1).strip().lower()}"
+
+    # dramarchive: /watch/<slug>/<ep>
+    m_da = re.search(r"/watch/([^/?#]+)", parsed.path, re.IGNORECASE)
+    if m_da:
+        return f"series:{m_da.group(1).strip().lower()}"
+
+    # dramatip / dramarchive / Next.js /series/<slug>(/episode-N)
     m = re.search(r"/series/([^/?#]+)", parsed.path, re.IGNORECASE)
     if m:
         return f"series:{m.group(1).strip().lower()}"

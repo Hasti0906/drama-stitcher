@@ -15,6 +15,7 @@ class Episode:
     title: str
     page_url: str
     stream_url: Optional[str] = None
+    stream_type: str = "auto"  # "auto", "mp4", or "hls"
     sources: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
 
@@ -47,15 +48,16 @@ class SeriesInfo:
 
 class SiteAdapter(ABC):
     name: str = "base"
+    requires_browser: bool = True
 
     @abstractmethod
     async def fetch_series(
-        self, url: str, session: BrowserSession, preferred_quality: str = "1080"
+        self, url: str, session: Optional[BrowserSession], preferred_quality: str = "1080"
     ) -> SeriesInfo:
         """Discover series title and full ordered episode list."""
 
     @abstractmethod
     async def resolve_episode_stream(
-        self, episode: Episode, session: BrowserSession, preferred_quality: str = "1080"
+        self, episode: Episode, session: Optional[BrowserSession], preferred_quality: str = "1080"
     ) -> tuple[str, dict[str, str]]:
         """Return (stream_url, http_headers) for a single episode."""

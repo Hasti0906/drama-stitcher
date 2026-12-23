@@ -23,6 +23,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "domains": ["dramatip.net", "www.dramatip.net"],
             "url_patterns": ["/series/"],
         },
+        "dramarchive": {
+            "description": "DramArchive free micro-drama archive (dramarchive.com)",
+            "domains": ["dramarchive.com", "www.dramarchive.com"],
+            "url_patterns": ["/watch/"],
+        },
+        "chartdrama": {
+            "description": "ChartDrama / FindDrama JSON-API catalog (chartdrama.com)",
+            "domains": ["chartdrama.com", "www.chartdrama.com"],
+            "url_patterns": ["/d/", "/p/"],
+        },
     },
     "settings": {
         "output_dir": "output",
@@ -42,8 +52,10 @@ def load_config() -> dict[str, Any]:
         return json.loads(json.dumps(DEFAULT_CONFIG))
     with SITES_CONFIG_PATH.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    # Ensure required keys exist
+    # Ensure required keys & newly added built-in templates exist
     data.setdefault("templates", {})
+    for tpl_name, tpl_defaults in DEFAULT_CONFIG["templates"].items():
+        data["templates"].setdefault(tpl_name, json.loads(json.dumps(tpl_defaults)))
     data.setdefault("settings", {})
     for k, v in DEFAULT_CONFIG["settings"].items():
         data["settings"].setdefault(k, v)

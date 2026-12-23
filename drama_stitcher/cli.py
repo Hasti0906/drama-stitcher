@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 import os
+import re
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,6 +43,7 @@ from .config import (
 from .downloader import DRMProtectedError, detect_drm, download_episode, is_valid_video
 from .history import canonical_series_key, find_in_history, load_history, record_download, save_history
 from .notify import play_batch_done, play_drama_done, play_error_tone
+from .search import SearchHit, search_all_sites
 from .stitcher import StitchReport, stitch_episodes
 
 console = Console()
@@ -215,12 +218,16 @@ async def run_drama_pipeline(
 
     adapter = get_adapter(template_name)
 
-    async with BrowserSession(headless=not visible_browser) as session:
-        if visible_browser:
+    async with AsyncExitStack() as stack:
+        session: BrowserSession | None = None
+        if adapter.requires_browser:
+            session = await stack.enter_async_context(BrowserSession(headless=not visible_browser))
+
+        if adapter.requires_browser and visible_browser:
             console.print(f"[bold cyan]Opening visible browser with '{template_name}' adapter...[/bold cyan]")
             series = await adapter.fetch_series(url, session, preferred_quality=preferred_quality)
         else:
-            with console.status(f"[bold cyan]Crawling series info using '{template_name}' adapter...[/bold cyan]"):
+            with console.status(f"[bold cyan]Fetching series info using '{template_name}' adapter...[/bold cyan]"):
                 series = await adapter.fetch_series(url, session, preferred_quality=preferred_quality)
 
         console.print(
@@ -321,7 +328,12 @@ async def run_drama_pipeline(
                         stream_url, headers = await adapter.resolve_episode_stream(
                             ep, session, preferred_quality=preferred_quality
                         )
-                        await download_episode(stream_url, dest, headers=headers)
+                        await download_episode(
+                            stream_url,
+                            dest,
+                            headers=headers,
+                            stream_type=ep.stream_type,
+                        )
                         downloaded_files[ep.index] = (dest, ep.title)
                         failed.pop(ep.index, None)
                         batch_ok += 1
@@ -904,12 +916,114 @@ def settings_menu(config: dict[str, Any]) -> None:
         console.print("[green]Settings saved.[/green]")
 
 
+def _append_url_to_queue_file(path: Path, url: str) -> bool:
+    """Append `url` to `queue.txt` if not already present."""
+    clean = url.strip()
+    if not clean:
+        return False
+    if path.exists():
+        existing = _load_urls_from_file(path)
+        existing_keys = {canonical_series_key(u) for u in existing}
+        if canonical_series_key(clean) in existing_keys:
+            return False
+        with path.open("a", encoding="utf-8") as f:
+            f.write(f"\n{clean}\n")
+        return True
+    path.write_text(
+        "# Paste one drama URL per line below (lines starting with # are ignored)\n"
+        f"{clean}\n",
+        encoding="utf-8",
+    )
+    return True
+
+
+def _guess_title_from_url(url: str) -> str:
+    m = re.search(r"/(?:series|watch|d|p)/(?:\d+/)?([^/?#]+)", url)
+    if m:
+        slug = re.sub(r"-\d{6,}$", "", m.group(1))
+        return slug.replace("-", " ").replace("_", " ").strip().title()
+    return ""
+
+
+def _render_search_results(query: str, hits: list[SearchHit], warnings: list[str]) -> None:
+    if warnings:
+        for w in warnings:
+            console.print(f"[dim yellow]Search notice: {w}[/dim yellow]")
+    if not hits:
+        console.print(f"\n[yellow]No matches found for '{query}' across supported sites.[/yellow]")
+        return
+
+    table = Table(title=f"Search Results for '{query}' ({len(hits)} found)", border_style="cyan")
+    table.add_column("#", style="cyan", justify="right")
+    table.add_column("Site", style="bold magenta")
+    table.add_column("Title", style="bold white")
+    table.add_column("Episodes", style="green")
+    table.add_column("Info", style="dim")
+
+    for i, h in enumerate(hits, start=1):
+        table.add_row(str(i), h.site, h.title[:52], h.episodes, h.extra[:22])
+    console.print()
+    console.print(table)
+
+
+def search_menu(
+    config: dict[str, Any],
+    initial_query: str | None = None,
+    exclude_sites: set[str] | None = None,
+) -> None:
+    query = (initial_query or "").strip()
+    if not query:
+        query = Prompt.ask("\nEnter drama title to search across all sites").strip()
+    if not query:
+        return
+
+    with console.status(f"[bold cyan]Searching DramArchive, DramaFren, and ChartDrama for '{query}'...[/bold cyan]"):
+        hits, warnings = asyncio.run(search_all_sites(query, config, exclude_sites=exclude_sites))
+
+    _render_search_results(query, hits, warnings)
+    if not hits:
+        return
+
+    console.print(
+        "\nEnter a result [cyan]number[/cyan] to download/queue it, or press [bold]ENTER[/bold] to go back."
+    )
+    pick_raw = Prompt.ask("Select #", default="").strip()
+    if not pick_raw or not pick_raw.isdigit():
+        return
+    idx = int(pick_raw)
+    if not (1 <= idx <= len(hits)):
+        console.print("[yellow]Invalid selection.[/yellow]")
+        return
+
+    chosen = hits[idx - 1]
+    console.print(
+        f"\n[bold]{chosen.title}[/bold] ([magenta]{chosen.site}[/magenta])\n[dim]{chosen.url}[/dim]\n"
+        "  [cyan][1][/cyan] Download & Stitch now\n"
+        f"  [cyan][2][/cyan] Add to [bold]{DEFAULT_QUEUE_FILE.name}[/bold]\n"
+        "  [cyan][3][/cyan] Back\n"
+    )
+    action = Prompt.ask("Action", choices=["1", "2", "3"], default="1")
+    if action == "1":
+        try:
+            asyncio.run(run_drama_pipeline(chosen.url, config, template_override=chosen.site, interactive=True))
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Cancelled by user.[/yellow]")
+        except Exception as exc:
+            console.print(f"\n[bold red]Error:[/bold red] {exc}")
+            play_error_tone(bool(config["settings"].get("completion_sound", True)))
+    elif action == "2":
+        if _append_url_to_queue_file(DEFAULT_QUEUE_FILE, chosen.url):
+            console.print(f"[green]Added to {DEFAULT_QUEUE_FILE.name}![/green]")
+        else:
+            console.print(f"[yellow]Already in {DEFAULT_QUEUE_FILE.name}.[/yellow]")
+
+
 def interactive_loop() -> None:
     config = load_config()
     console.print(
         Panel.fit(
             f"[bold cyan]Drama Stitcher[/bold cyan] [dim]v{__version__}[/dim]\n"
-            "[white]Paste one or many drama URLs -> Download episodes -> Stitch into full movies[/white]",
+            "[white]Paste URLs or search across DramArchive, ChartDrama, DramaFren & DramaTip[/white]",
             border_style="cyan",
         )
     )
@@ -918,22 +1032,25 @@ def interactive_loop() -> None:
         console.print(
             "\n  [cyan][1][/cyan] Download & Stitch a Drama\n"
             "  [cyan][2][/cyan] Batch Queue (multiple dramas one by one)\n"
-            "  [cyan][3][/cyan] Manage Site Domains (mirrors / blocked URLs)\n"
-            "  [cyan][4][/cyan] View Download History\n"
-            "  [cyan][5][/cyan] Settings\n"
-            "  [cyan][6][/cyan] Exit\n"
+            "  [cyan][3][/cyan] Search Dramas Across All Sites\n"
+            "  [cyan][4][/cyan] Manage Site Domains (mirrors / blocked URLs)\n"
+            "  [cyan][5][/cyan] View Download History\n"
+            "  [cyan][6][/cyan] Settings\n"
+            "  [cyan][7][/cyan] Exit\n"
         )
-        choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6"], default="1")
-        if choice == "6":
+        choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6", "7"], default="1")
+        if choice == "7":
             console.print("[dim]Goodbye![/dim]")
             return
         elif choice == "2":
             batch_queue_menu(config)
         elif choice == "3":
-            manage_sites_menu(config)
+            search_menu(config)
         elif choice == "4":
-            history_menu()
+            manage_sites_menu(config)
         elif choice == "5":
+            history_menu()
+        elif choice == "6":
             settings_menu(config)
         elif choice == "1":
             url = Prompt.ask("\nPaste the drama URL").strip()
@@ -956,13 +1073,29 @@ def interactive_loop() -> None:
                 if not Confirm.ask("Download again anyway?", default=False):
                     continue
 
+            failed_title = ""
+            failed_site, _ = resolve_template(url, config)
             try:
-                asyncio.run(run_drama_pipeline(url, config, interactive=True))
+                res = asyncio.run(run_drama_pipeline(url, config, interactive=True))
+                if res.status in ("failed", "incomplete"):
+                    failed_title = res.title or _guess_title_from_url(url)
             except KeyboardInterrupt:
                 console.print("\n[yellow]Cancelled by user.[/yellow]")
+            except DRMProtectedError as drm_exc:
+                console.print(f"\n[bold red]DRM Protected:[/bold red] {drm_exc}")
+                play_error_tone(bool(config["settings"].get("completion_sound", True)))
+                failed_title = drm_exc.series_title or _guess_title_from_url(url)
             except Exception as exc:
                 console.print(f"\n[bold red]Error:[/bold red] {exc}")
                 play_error_tone(bool(config["settings"].get("completion_sound", True)))
+                failed_title = _guess_title_from_url(url)
+
+            if failed_title and Confirm.ask(
+                f"\nSearch other supported sites for [bold]{failed_title}[/bold]?",
+                default=True,
+            ):
+                exclude = {failed_site} if failed_site else set()
+                search_menu(config, initial_query=failed_title, exclude_sites=exclude)
 
 
 def main() -> None:
@@ -971,6 +1104,7 @@ def main() -> None:
         description="Crawl, download, and losslessly stitch micro-drama episodes into one MP4.",
     )
     parser.add_argument("url", nargs="?", help="Drama series URL to download & stitch")
+    parser.add_argument("--search", help="Search drama title across all supported sites")
     parser.add_argument("--queue", type=Path, help="Path to text file with one drama URL per line")
     parser.add_argument("--template", choices=list(ADAPTERS.keys()), help="Force a specific site template")
     parser.add_argument("--episodes", help="Episode range (e.g. 'all', '1-5', '1,2,3')")
@@ -985,6 +1119,13 @@ def main() -> None:
     config = load_config()
     del_override = False if args.keep_episodes else (True if args.delete_episodes else None)
     vis_override = True if args.visible else (False if args.headless else None)
+
+    if args.search:
+        hits, warnings = asyncio.run(search_all_sites(args.search, config))
+        _render_search_results(args.search, hits, warnings)
+        for i, h in enumerate(hits, start=1):
+            console.print(f"  [dim][{i}][/dim] {h.url}")
+        return
 
     if args.queue:
         if not args.queue.exists():
