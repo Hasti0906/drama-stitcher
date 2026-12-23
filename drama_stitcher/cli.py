@@ -38,7 +38,7 @@ from .config import (
     sanitize_filename,
     save_config,
 )
-from .downloader import download_episode, is_valid_video
+from .downloader import DRMProtectedError, detect_drm, download_episode, is_valid_video
 from .history import canonical_series_key, find_in_history, load_history, record_download, save_history
 from .notify import play_batch_done, play_drama_done, play_error_tone
 from .stitcher import StitchReport, stitch_episodes
@@ -303,6 +303,11 @@ async def run_drama_pipeline(
                         return
                     try:
                         if is_valid_video(dest):
+                            drm = detect_drm(dest)
+                            if drm:
+                                raise DRMProtectedError(
+                                    f"This drama uses {drm} and cannot be downloaded or stitched."
+                                )
                             downloaded_files[ep.index] = (dest, ep.title)
                             failed.pop(ep.index, None)
                             batch_ok += 1
@@ -321,6 +326,12 @@ async def run_drama_pipeline(
                         failed.pop(ep.index, None)
                         batch_ok += 1
                         consecutive_fails = 0
+                    except DRMProtectedError as drm_exc:
+                        err_msg = str(drm_exc)
+                        failed[ep.index] = (ep, err_msg)
+                        batch_fail += 1
+                        aborted_early = True
+                        progress.console.print(f"[bold red]DRM Detected on Ep {ep.index}:[/bold red] {err_msg}")
                     except Exception as exc:
                         err_msg = str(exc)
                         failed[ep.index] = (ep, err_msg)

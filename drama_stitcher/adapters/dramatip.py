@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from playwright.async_api import Page
 
@@ -37,12 +38,33 @@ def _unescape_rsc(text: str) -> str:
     )
 
 
+def _is_expired_signed_url(url: str) -> bool:
+    """Detect expired Tencent VOD / cdreader hex `t=` or Unix `expires=` timestamps."""
+    try:
+        qs = parse_qs(urlparse(url).query)
+        now = time.time()
+        if "t" in qs and qs["t"]:
+            raw_t = qs["t"][0].strip()
+            if re.fullmatch(r"[0-9a-fA-F]{8}", raw_t):
+                if int(raw_t, 16) < now + 15:
+                    return True
+        for key in ("expires", "Expires", "exp"):
+            if key in qs and qs[key] and qs[key][0].isdigit():
+                if int(qs[key][0]) < now + 15:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def _extract_stream_urls_from_text(text: str) -> list[str]:
     cleaned = _unescape_rsc(text)
     found: list[str] = []
     for m in _STREAM_RE.findall(cleaned):
         lower = m.lower()
         if any(skip in lower for skip in ("doubleclick", "googlesyndication", "adservice", "popads")):
+            continue
+        if _is_expired_signed_url(m):
             continue
         if m not in found:
             found.append(m)
@@ -162,35 +184,51 @@ class DramatipAdapter(SiteAdapter):
             page = await self._get_page(session, host)
 
             found: list[tuple[str, dict[str, str]]] = []
+            fallback_requests: list[tuple[str, dict[str, str]]] = []
             stream_event = asyncio.Event()
 
-            def _record(u: str, req_headers: Optional[dict[str, str]] = None) -> None:
+            def _extract_hdrs(req_headers: Optional[dict[str, str]]) -> dict[str, str]:
+                hdrs: dict[str, str] = {}
+                if req_headers:
+                    for k in ("referer", "origin", "user-agent"):
+                        if req_headers.get(k):
+                            hdrs[k.title()] = req_headers[k]
+                return hdrs
+
+            def _record(u: str, req_headers: Optional[dict[str, str]] = None, verified: bool = True) -> None:
                 lower = u.lower()
                 if any(skip in lower for skip in ("doubleclick", "googlesyndication", "adservice", "popads")):
                     return
-                if not any(u == existing[0] for existing in found):
-                    hdrs: dict[str, str] = {}
-                    if req_headers:
-                        for k in ("referer", "origin", "user-agent"):
-                            if req_headers.get(k):
-                                hdrs[k.title()] = req_headers[k]
-                    found.append((u, hdrs))
-                    stream_event.set()
+                if _is_expired_signed_url(u):
+                    return
+                target = found if verified else fallback_requests
+                if not any(u == existing[0] for existing in target):
+                    target.append((u, _extract_hdrs(req_headers)))
+                    if verified:
+                        stream_event.set()
 
             def _on_request(req) -> None:
                 lower = req.url.lower()
                 if any(ext in lower for ext in (".m3u8", ".mp4", ".mpd")):
-                    _record(req.url, req.headers)
+                    # Keep as unverified fallback only — wait for 2xx response to avoid 403/expired URLs!
+                    _record(req.url, req.headers, verified=False)
 
             async def _on_response(resp) -> None:
                 ct = (resp.headers.get("content-type") or "").lower()
-                if "mpegurl" in ct or "video/mp4" in ct or "dash+xml" in ct:
-                    _record(resp.url, resp.request.headers)
+                lower_url = resp.url.lower()
+                is_media_url = any(ext in lower_url for ext in (".m3u8", ".mp4", ".mpd"))
+                is_media_ct = "mpegurl" in ct or "video/mp4" in ct or "dash+xml" in ct
+
+                if is_media_url or is_media_ct:
+                    # Only accept successful (200/206) stream responses; ignore 403/404 expired URLs
+                    # so the player's automatic fallback/refresh request gets captured instead!
+                    if 200 <= resp.status < 300:
+                        _record(resp.url, resp.request.headers, verified=True)
                 elif ("application/json" in ct or "text/x-component" in ct) and host in resp.url:
                     try:
                         txt = await resp.text()
                         for u in _extract_stream_urls_from_text(txt):
-                            _record(u, {"referer": f"{origin}/"})
+                            _record(u, {"referer": f"{origin}/"}, verified=True)
                     except Exception:
                         pass
 
@@ -247,14 +285,17 @@ class DramatipAdapter(SiteAdapter):
                     except Exception:
                         pass
 
-                # 4. Final fallback: inspect <video> currentSrc or re-scan updated DOM
+                # 4. Final fallback: inspect <video> currentSrc or non-expired observed requests
                 if not found:
                     try:
                         src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
-                        if src and src.startswith("http"):
-                            _record(src, {"referer": f"{origin}/"})
+                        if src and src.startswith("http") and not _is_expired_signed_url(src):
+                            _record(src, {"referer": f"{origin}/"}, verified=True)
                     except Exception:
                         pass
+                if not found and fallback_requests:
+                    # Prefer the LAST observed non-expired request (player error-recovery URLs come last)
+                    found.append(fallback_requests[-1])
 
                 if not found:
                     # Capture diagnostic info so the user sees WHY it failed

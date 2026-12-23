@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,47 @@ from typing import Callable, Optional
 import httpx
 
 from .browser import DEFAULT_USER_AGENT
+
+
+class DRMProtectedError(RuntimeError):
+    """Raised when a downloaded video file uses DRM / proprietary frame encryption."""
+
+
+def detect_drm(file_path: Path) -> str | None:
+    """Inspect container tags/codec tags via ffprobe and return DRM label if encrypted, else None."""
+    if not file_path.exists() or file_path.stat().st_size < 10_000:
+        return None
+    try:
+        raw = subprocess.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "format_tags:stream=codec_tag_string",
+                "-of",
+                "json",
+                str(file_path),
+            ],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=15,
+        )
+        data = json.loads(raw)
+        tags = data.get("format", {}).get("tags", {}) or {}
+        for k in tags:
+            kl = str(k).lower()
+            if "aliyunprivatekey" in kl:
+                return "Aliyun Private Encryption DRM"
+            if "drm" in kl or "privatekeyuri" in kl:
+                return f"Encrypted DRM ({k})"
+        for s in data.get("streams", []):
+            tag = str(s.get("codec_tag_string") or "").lower()
+            if tag in ("encv", "enca", "cenc", "cbcs"):
+                return f"CENC/Widevine DRM ({tag})"
+    except Exception:
+        pass
+    return None
 
 
 def get_media_duration(file_path: Path) -> float:
@@ -88,9 +130,17 @@ async def download_direct_mp4(
                                     progress_cb(downloaded, total)
 
             if is_valid_video(part):
+                drm = detect_drm(part)
+                if drm:
+                    part.unlink(missing_ok=True)
+                    raise DRMProtectedError(
+                        f"This drama uses {drm} and cannot be downloaded or stitched."
+                    )
                 part.replace(dest)
                 return dest
             raise RuntimeError(f"Downloaded file failed ffprobe validation: {part}")
+        except DRMProtectedError:
+            raise
         except Exception as exc:
             last_err = exc
             if part.exists():
@@ -164,6 +214,10 @@ async def download_hls_stream(
 
     ok, err1 = await _run_ytdlp_once(url, tmp_out, req_headers, retries)
     if ok:
+        drm = detect_drm(tmp_out)
+        if drm:
+            tmp_out.unlink(missing_ok=True)
+            raise DRMProtectedError(f"This drama uses {drm} and cannot be downloaded or stitched.")
         tmp_out.replace(dest)
         return dest
 

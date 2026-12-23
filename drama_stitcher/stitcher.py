@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from collections import Counter
 from dataclasses import dataclass
@@ -174,14 +175,8 @@ def stitch_episodes(
 
     concat_list = work_dir / "_concat_list.txt"
     chapters_file = work_dir / "_chapters.txt"
+    norm_dir = work_dir / "_norm_clips"
     tmp_out = work_dir / "_stitching_output.tmp.mp4"
-
-    # Write concat demuxer list (escaped forward slashes work cleanly on Windows ffmpeg)
-    concat_lines = []
-    for c in clips:
-        escaped_path = c.path.resolve().as_posix().replace("'", "'\\''")
-        concat_lines.append(f"file '{escaped_path}'")
-    concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
     if add_chapters:
         _write_chapters_file(clips, chapters_file, series_title)
@@ -190,40 +185,78 @@ def stitch_episodes(
 
     try:
         if stream_copy:
+            concat_lines = [
+                f"file '{c.path.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                for c in clips
+            ]
+            concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
             if add_chapters:
                 cmd.extend(["-i", str(chapters_file), "-map", "0", "-map_metadata", "1"])
             cmd.extend(["-c", "copy", "-movflags", "+faststart", str(tmp_out)])
             mode = "lossless (stream copy)"
         else:
-            # Normalize mismatched clips to the dominant resolution across all episodes
+            # Normalize each clip independently into uniform MPEG-TS before concat so mismatched
+            # resolutions / H.264 extradata (e.g. 1078x1920 vs 1080x1920) never cause NAL corruption.
             dim_counts = Counter((c.width, c.height) for c in clips if c.width and c.height)
             target_w, target_h = dim_counts.most_common(1)[0][0] if dim_counts else (720, 1280)
+            # Ensure even dimensions for yuv420p H.264
+            target_w = target_w + (target_w % 2)
+            target_h = target_h + (target_h % 2)
+
+            norm_dir.mkdir(parents=True, exist_ok=True)
+            norm_paths: list[Path] = []
+            for idx, c in enumerate(clips, start=1):
+                norm_path = norm_dir / f"clip_{idx:04d}.ts"
+                norm_cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(c.path)]
+                if not c.audio_codec:
+                    norm_cmd.extend(["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-shortest"])
+                norm_cmd.extend(
+                    [
+                        "-vf",
+                        f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                        f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+                        "-r",
+                        "30",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "20",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "128k",
+                        "-ar",
+                        "44100",
+                        "-ac",
+                        "2",
+                        "-f",
+                        "mpegts",
+                        str(norm_path),
+                    ]
+                )
+                nres = subprocess.run(norm_cmd, capture_output=True, text=True)
+                if nres.returncode != 0:
+                    raise RuntimeError(
+                        f"FFmpeg normalization failed on {c.path.name}: {nres.stderr[:400]}"
+                    )
+                norm_paths.append(norm_path)
+
+            concat_lines = [
+                f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                for p in norm_paths
+            ]
+            concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
             if add_chapters:
-                cmd.extend(["-i", str(chapters_file), "-map", "0:v", "-map", "0:a?", "-map_metadata", "1"])
-            cmd.extend(
-                [
-                    "-vf",
-                    f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                    f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "20",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "128k",
-                    "-ar",
-                    "44100",
-                    "-movflags",
-                    "+faststart",
-                    str(tmp_out),
-                ]
-            )
+                cmd.extend(["-i", str(chapters_file), "-map", "0", "-map_metadata", "1"])
+            cmd.extend(["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp_out)])
             mode = f"re-encoded (normalized to {target_w}x{target_h})"
 
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -257,5 +290,6 @@ def stitch_episodes(
     finally:
         concat_list.unlink(missing_ok=True)
         chapters_file.unlink(missing_ok=True)
+        shutil.rmtree(norm_dir, ignore_errors=True)
         if tmp_out.exists():
             tmp_out.unlink(missing_ok=True)
