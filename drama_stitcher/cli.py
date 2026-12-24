@@ -532,24 +532,33 @@ async def run_drama_pipeline(
                         # Re-download gave a real different episode! Recompute duplicates normally.
                         dup_pairs = _find_duplicate_indices(ep_hashes)
 
-                # Step B: Re-download any remaining non-padding duplicate episodes
+                # Step B: Re-download BOTH episodes in any non-padding duplicate pair
+                # (re-downloading both orig_idx and dup_idx heals stale RESUMED files on orig_idx!)
                 if dup_pairs:
-                    dup_eps: list[Episode] = []
+                    indices_to_redownload: list[int] = []
+                    seen_redl: set[int] = set()
                     for dup_idx, orig_idx, short_hash in dup_pairs:
-                        if dup_idx not in downloaded_files:
-                            continue
                         proc_log.log(
-                            f"DUPLICATE_DETECTED | Ep {dup_idx:03d} identical to Ep {orig_idx:03d} (sha256={short_hash}) -> re-downloading"
+                            f"DUPLICATE_DETECTED | Ep {dup_idx:03d} identical to Ep {orig_idx:03d} "
+                            f"(sha256={short_hash}) -> re-downloading BOTH Ep {orig_idx} & Ep {dup_idx}"
                         )
                         console.print(
-                            f"[yellow]Duplicate detected:[/yellow] Ep {dup_idx} matched Ep {orig_idx} — re-downloading Ep {dup_idx}..."
+                            f"[yellow]Duplicate detected:[/yellow] Ep {dup_idx} matched Ep {orig_idx} "
+                            f"— re-downloading both Ep {orig_idx} & Ep {dup_idx}..."
                         )
-                        dup_path, _ = downloaded_files.pop(dup_idx)
+                        for target_idx in (orig_idx, dup_idx):
+                            if target_idx not in seen_redl and target_idx in downloaded_files:
+                                seen_redl.add(target_idx)
+                                indices_to_redownload.append(target_idx)
+
+                    dup_eps: list[Episode] = []
+                    for target_idx in sorted(indices_to_redownload):
+                        dup_path, _ = downloaded_files.pop(target_idx)
                         dup_path.unlink(missing_ok=True)
-                        ep_obj = ep_lookup[dup_idx]
+                        ep_obj = ep_lookup[target_idx]
                         ep_obj.stream_url = None
                         if hasattr(adapter, "forget_episode_stream"):
-                            adapter.forget_episode_stream(dup_idx)  # type: ignore[attr-defined]
+                            adapter.forget_episode_stream(target_idx)  # type: ignore[attr-defined]
                         dup_eps.append(ep_obj)
 
                     if dup_eps:

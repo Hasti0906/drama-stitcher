@@ -402,17 +402,38 @@ class DramatipAdapter(SiteAdapter):
                 #    with a 200 OK background request at the exact same moment Episode N mounts!
                 #    So whenever <video>.currentSrc is a direct http(s):// URL, ALWAYS trust it
                 #    over background network responses (100% immune to +1 prefetch shifting!).
+                async def _read_direct_video_src(wait_for_refresh: bool = True) -> str:
+                    """Read direct http(s) <video>.src; if it starts expired (e.g. cdreader.com),
+                    wait briefly for the player's own error-recovery to swap it to a fresh URL
+                    instead of falling through to prefetched Episode N+1 traffic!
+                    """
+                    try:
+                        src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
+                    except Exception:
+                        return ""
+                    if not src or not src.startswith("http"):
+                        return ""
+                    if not _is_expired_signed_url(src):
+                        return src
+                    if not wait_for_refresh:
+                        return ""
+                    # Poll up to 5s for the player to replace the expired URL on <video>
+                    for _ in range(20):
+                        await asyncio.sleep(0.25)
+                        try:
+                            cur = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
+                        except Exception:
+                            break
+                        if cur and cur.startswith("http") and not _is_expired_signed_url(cur):
+                            return cur
+                    return ""
+
                 direct_video_src = ""
                 try:
                     await page.wait_for_selector("video[src]", timeout=2000)
                 except Exception:
                     pass
-                try:
-                    src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
-                    if src and src.startswith("http") and not _is_expired_signed_url(src):
-                        direct_video_src = src
-                except Exception:
-                    pass
+                direct_video_src = await _read_direct_video_src(wait_for_refresh=True)
 
                 if not direct_video_src and not found:
                     try:
@@ -425,12 +446,7 @@ class DramatipAdapter(SiteAdapter):
                         await asyncio.wait_for(stream_event.wait(), timeout=6.0)
                     except Exception:
                         pass
-                    try:
-                        src = await page.eval_on_selector("video", "v => v.currentSrc || v.src || ''")
-                        if src and src.startswith("http") and not _is_expired_signed_url(src):
-                            direct_video_src = src
-                    except Exception:
-                        pass
+                    direct_video_src = await _read_direct_video_src(wait_for_refresh=True)
 
                 # 4. Select the final stream URL (direct <video>.src wins over prefetched network traffic!)
                 chosen_url = ""
