@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 175" width="960" height="175" role="img" aria-label="Drama Stitcher Architecture Pipeline: Rich CLI to Site Adapters to Async Downloader to Dual ffprobe Audit to FFmpeg Stitcher">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f1420" />
+      <stop offset="100%" stop-color="#141b2d" />
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8" />
+    </marker>
+    <style>
+      .step { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 700; letter-spacing: 0.8px; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #f1f5f9; }
+      .sub1 { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 500; fill: #cbd5e1; }
+      .sub2 { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 11px; fill: #94a3b8; }
+      .card { fill: #182032; stroke: #2b3854; stroke-width: 1.25; }
+      .card-hi { fill: #1a243b; stroke: #38bdf8; stroke-width: 1.5; }
+    </style>
+  </defs>
+
+  <!-- Outer container -->
+  <rect x="4" y="4" width="952" height="167" rx="14" fill="url(#bgGrad)" stroke="#263147" stroke-width="1.5" />
+
+  <!-- Step 1: CLI & Queue -->
+  <rect x="24" y="26" width="158" height="123" rx="10" class="card" />
+  <rect x="77" y="39" width="52" height="18" rx="9" fill="#082f49" stroke="#0284c7" stroke-width="1" />
+  <text x="103" y="51.5" text-anchor="middle" class="step" fill="#7dd3fc">STEP 1</text>
+  <text x="103" y="80" text-anchor="middle" class="title">CLI &amp; Queue</text>
+  <text x="103" y="105" text-anchor="middle" class="sub1">Rich TUI · Flags</text>
+  <text x="103" y="125" text-anchor="middle" class="sub2">URL · Batch · Search</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="185" y1="87.5" x2="207" y2="87.5" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+  <!-- Step 2: Site Adapters -->
+  <rect x="212" y="26" width="158" height="123" rx="10" class="card-hi" />
+  <rect x="265" y="39" width="52" height="18" rx="9" fill="#2e1065" stroke="#a855f7" stroke-width="1" />
+  <text x="291" y="51.5" text-anchor="middle" class="step" fill="#d8b4fe">STEP 2</text>
+  <text x="291" y="80" text-anchor="middle" class="title">Site Adapters</text>
+  <text x="291" y="105" text-anchor="middle" class="sub1">adapters/ + sites.json</text>
+  <text x="291" y="125" text-anchor="middle" class="sub2">HTTP API / Playwright</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="373" y1="87.5" x2="395" y2="87.5" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+  <!-- Step 3: Downloader -->
+  <rect x="400" y="26" width="158" height="123" rx="10" class="card" />
+  <rect x="453" y="39" width="52" height="18" rx="9" fill="#172554" stroke="#3b82f6" stroke-width="1" />
+  <text x="479" y="51.5" text-anchor="middle" class="step" fill="#93c5fd">STEP 3</text>
+  <text x="479" y="80" text-anchor="middle" class="title">Downloader</text>
+  <text x="479" y="105" text-anchor="middle" class="sub1">Concurrent + Resume</text>
+  <text x="479" y="125" text-anchor="middle" class="sub2">httpx · yt-dlp · Retries</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="561" y1="87.5" x2="583" y2="87.5" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+  <!-- Step 4: Quality Audit -->
+  <rect x="588" y="26" width="158" height="123" rx="10" class="card" />
+  <rect x="641" y="39" width="52" height="18" rx="9" fill="#422006" stroke="#f59e0b" stroke-width="1" />
+  <text x="667" y="51.5" text-anchor="middle" class="step" fill="#fcd34d">STEP 4</text>
+  <text x="667" y="80" text-anchor="middle" class="title">Quality Audit</text>
+  <text x="667" y="105" text-anchor="middle" class="sub1">Dual ffprobe</text>
+  <text x="667" y="125" text-anchor="middle" class="sub2">Codec &amp; Resolution</text>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="749" y1="87.5" x2="771" y2="87.5" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)" />
+
+  <!-- Step 5: FFmpeg Stitcher -->
+  <rect x="776" y="26" width="158" height="123" rx="10" class="card-hi" />
+  <rect x="829" y="39" width="52" height="18" rx="9" fill="#052e16" stroke="#22c55e" stroke-width="1" />
+  <text x="855" y="51.5" text-anchor="middle" class="step" fill="#86efac">STEP 5</text>
+  <text x="855" y="80" text-anchor="middle" class="title">FFmpeg Stitcher</text>
+  <text x="855" y="105" text-anchor="middle" class="sub1">-c copy / GPU Encode</text>
+  <text x="855" y="125" text-anchor="middle" class="sub2">Chaptered .mp4</text>
+</svg>
