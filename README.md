@@ -1,70 +1,174 @@
-# Drama Stitcher
+<p align="center">
+  <img src="assets/app.png" alt="Drama Stitcher Icon" width="110" />
+</p>
 
-A fast, future-proof Python CLI tool that crawls short-form micro-drama websites, downloads all episodes concurrently (with resume support), and losslessly stitches them into a single full-length `.mp4` movie with episode chapter markers.
+<h1 align="center">Drama Stitcher</h1>
 
-## Features
+<p align="center">
+  <strong>A modular Python CLI media pipeline for short-form episodic web series</strong><br />
+  Crawls, concurrently downloads (with resume), audits with <code>ffprobe</code>, and losslessly stitches dozens of 1–2 minute clips into a single chaptered <code>.mp4</code> movie.
+</p>
 
-- **Simple Interactive CLI** — Paste one drama URL or a whole batch of URLs and let it handle discovery, downloading, and stitching.
-- **Multi-Site Title Search & Auto-Backup** — Search a drama title across `dramarchive.com`, `v2.dramafren.org`, and `chartdrama.com` simultaneously from the CLI (`[3] Search Dramas Across All Sites` or `--search "title"`), and automatically offer backup searches when a drama fails or is DRM-protected.
-- **Batch Queue Mode** — Paste multiple links directly or load from `queue.txt` to process dramas one by one, automatically removing completed URLs from `queue.txt` and printing a final summary table.
-- **Dual Quality Audit & Smart Filenames** — Audits every downloaded episode AND the final stitched `.mp4` with `ffprobe`, naming outputs like `Drama Title [Ep 1-60] [720p].mp4`.
-- **Download History & Duplicate Protection** — Saves completed runs in `history.json` and warns before re-downloading a drama (even if the website changed to a mirror domain).
-- **Completion Sound** — Plays a warm acoustic guitar or felt piano chime when a drama or full batch queue finishes (selectable & previewable in Settings).
-- **Live Hibernate-When-Done (`[H]` Hotkey)** — Press **`H`** at any time during a running batch or single download to toggle Windows Hibernate ON/OFF without interrupting anything (includes a 60-second cancellable countdown before running `shutdown /h`, plus `--hibernate` CLI flag).
-- **GPU-Accelerated & Lossless FFmpeg Stitching** — Uses stream copy (`-c copy`) when codecs match (stitches 50–60 episodes in seconds), and automatically normalizes mixed-resolution clips using GPU hardware encoding (`NVIDIA NVENC` / `Intel QuickSync` / `AMD AMF` / `Windows MF`, with CPU fallback) and live progress bars.
-- **MP4 Chapter Markers** — Embeds `Episode 1`, `Episode 2`, ... chapters so you can still jump between episodes in VLC or mobile players.
-- **Future-Proof Domain & Mirror Management** — Separates site **templates** (`dramafren`, `dramatip`, `generic`) from **domains** in `sites.json`. If a site moves to a new domain (e.g., `v2.dramafren.org` → `v5.dramafren.su`), URL-structure auto-detection still recognizes it, and you can add/replace domains right from the CLI menu.
-- **Auto-Cleanup Option** — Automatically deletes temporary `ep_001.mp4` clips after verifying the stitched movie (toggleable in Settings).
-- **Ad & Overlay Protection** — Blocks ad/scareware networks and strips transparent click-jacking overlays during crawling.
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/FFmpeg-Lossless%20%26%20GPU-007808?style=flat-square&logo=ffmpeg&logoColor=white" alt="FFmpeg" />
+  <img src="https://img.shields.io/badge/Playwright-Headless%20%2B%20API-2EAD33?style=flat-square" alt="Playwright" />
+  <img src="https://img.shields.io/badge/CLI-Rich%20TUI-06B6D4?style=flat-square" alt="Rich CLI" />
+  <img src="https://img.shields.io/badge/GPU-NVENC%20%C2%B7%20QSV%20%C2%B7%20AMF-76B900?style=flat-square" alt="GPU Accelerated" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="MIT License" /></a>
+</p>
 
-## Supported Site Templates
+<p align="center">
+  <a href="#why-i-built-this">Why I Built This</a> &middot;
+  <a href="#key-features">Features</a> &middot;
+  <a href="#architecture">Architecture</a> &middot;
+  <a href="#supported-site-adapters">Site Adapters</a> &middot;
+  <a href="#quick-start">Quick Start</a> &middot;
+  <a href="#usage">Usage</a> &middot;
+  <a href="#project-layout">Project Layout</a>
+</p>
 
-| Template | Example URL | Delivery |
+---
+
+## Why I Built This
+
+Short-form web series and AI micro-dramas tell a full story across 50–80 tiny 1–2 minute episodes. Watching them back-to-back in ad-heavy browser players means constant buffering, repetitive clicks, and broken playback continuity.
+
+I built **Drama Stitcher** as a personal-use local media pipeline to turn fragmented short episodes into a single, seamless `.mp4` with native episode chapter markers—while engineering it to stay clean and resilient over time through decoupled site adapters, zero-browser HTTP/JSON extraction wherever possible, dual `ffprobe` quality auditing, and lossless FFmpeg stitching with automatic GPU fallback.
+
+---
+
+## Key Features
+
+### Discovery & Resilience
+- **Decoupled Adapter & Mirror Architecture (`sites.json`):** Separates scraping **templates** (`dramarchive`, `chartdrama`, `dramafren`, `dramatip`, `generic`) from mutable **domains**. If a site moves to a new mirror (e.g., `v2.dramafren.org` → `v5.dramafren.su`), URL-structure auto-detection still recognizes it, and domains can be added or swapped directly from the CLI.
+- **Multi-Site Async Title Search & Backup Recovery:** Search a title across `dramarchive.com`, `v2.dramafren.org`, and `chartdrama.com` simultaneously (`[3]` in the menu or `--search "title"`), with automatic backup search suggestions if a source fails or is DRM-protected.
+- **Ad & Overlay Protection:** Blocks ad/scareware network requests and strips transparent click-jacking overlays during Playwright crawling.
+
+### High-Speed Video & Audio Pipeline
+- **Concurrent Downloads with Resume & Recovery:** Downloads episodes concurrently via `httpx` / `yt-dlp` with resume support, missing-episode retry prompts, and optional partial stitching (clearly tagged `INCOMPLETE`).
+- **Dual `ffprobe` Quality Audit & Smart Naming:** Inspects every downloaded episode *and* the final stitched movie with `ffprobe`, naming files cleanly like `Drama Title [Ep 1-60] [720p].mp4`.
+- **Lossless Stitching with GPU Hardware Fallback:** Uses FFmpeg stream copy (`-c copy`) when codecs match—stitching 50–60 episodes in seconds—and automatically normalizes mixed-resolution clips using GPU hardware encoding (`NVIDIA NVENC`, `Intel QuickSync`, `AMD AMF`, or `Windows MF`, with CPU fallback) and live progress bars.
+- **Native MP4 Chapter Markers:** Embeds `Episode 1`, `Episode 2`, … chapter metadata so you can jump straight to any episode in VLC or mobile video players.
+
+### Interactive UX & Automation
+- **Rich Interactive TUI + Direct CLI:** Use the guided menu (or double-click `run.bat`) for everyday runs, or pass flags directly for scripted workflows.
+- **Batch Queue Mode (`queue.txt`):** Paste multiple links or load from a queue file to process dramas sequentially, auto-removing completed URLs and printing a final Rich summary table.
+- **Duplicate-Protected History (`history.json`):** Tracks completed runs and warns before re-downloading a series—even if the source moved to a mirror domain.
+- **Live Hibernate-When-Done (`[H]` Hotkey):** Press **`H`** at any time during a download or batch queue to toggle Windows Hibernation ON/OFF without interrupting progress (includes a 60-second cancellable countdown before `shutdown /h`, plus `--hibernate`).
+- **Auto-Cleanup & Synthesized Completion Chimes:** Optionally removes temporary `ep_001.mp4` clips after verifying the stitched movie, and plays a warm synthesized acoustic guitar or felt piano chime when a drama or batch completes (selectable and previewable in Settings).
+
+---
+
+## Architecture
+
+<p align="center">
+  <img src="assets/architecture.svg" alt="Drama Stitcher Architecture Pipeline: CLI & Queue -> Site Adapters -> Concurrent Downloader -> Dual ffprobe Audit -> FFmpeg Stitcher" width="100%" />
+</p>
+
+1. **CLI & Queue (`cli.py`):** Drives the `Rich` interactive menu, multi-site search (`search.py`), batch queue processing, duplicate checks (`history.py`), and live `[H]` hibernate toggle (`power.py`).
+2. **Site Adapters (`adapters/` + `sites.json`):** Matches URLs to modular templates—preferring fast, zero-browser HTTP/JSON APIs (`dramarchive`, `chartdrama`) and falling back to Playwright (`browser.py`) only when dynamic rendering or stream sniffing is required.
+3. **Concurrent Downloader (`downloader.py`):** Fetches direct MP4 or HLS (`.m3u8`) streams in parallel with resume support and interactive retry handling for missing episodes.
+4. **Dual Quality Audit (`stitcher.py`):** Runs `ffprobe` across individual clips to detect resolution/codec mismatches before stitching, and audits the final `.mp4` afterward.
+5. **Lossless / GPU Stitcher (`stitcher.py`):** Concatenates matching streams via `-c copy` in seconds—or transcodes mismatched clips via NVENC / QSV / AMF / MF—while embedding MP4 episode chapter markers and firing completion chimes (`notify.py`).
+
+---
+
+## Supported Site Adapters
+
+| Template | Example URL | Delivery Mechanism |
 | :--- | :--- | :--- |
+| `dramarchive` | `https://dramarchive.com/series/<slug>` | Pure HTTP/JSON API *(zero browser)* — MP4 & HLS |
+| `chartdrama` | `https://chartdrama.com/d/<id>/<slug>` | Pure HTTP/JSON API *(zero browser)* — HLS `.m3u8` |
 | `dramafren` | `https://v2.dramafren.org/?msdb_book=...&msdb_lang=en` | Direct MP4 (`1080p` / `720p` / `540p`) |
-| `dramatip` | `https://dramatip.net/series/<slug>` | HLS (`.m3u8`) / MP4 via Playwright (with 503 backoff & upfront DRM check) |
-| `dramarchive` | `https://dramarchive.com/series/<slug>` | Pure HTTP/JSON API (zero browser!) — MP4 & HLS |
-| `chartdrama` | `https://chartdrama.com/d/<id>/<slug>` | Pure HTTP/JSON API (zero browser!) — HLS `.m3u8` |
-| `generic` | Any compatible streaming page | Automatic `.m3u8` / `.mp4` sniffer |
+| `dramatip` | `https://dramatip.net/series/<slug>` | HLS (`.m3u8`) / MP4 via Playwright *(with 503 backoff & upfront DRM check)* |
+| `generic` | Any compatible streaming page | Automatic `.m3u8` / `.mp4` network sniffer |
 
-## Requirements
+---
 
-- Python 3.10+
-- [FFmpeg](https://ffmpeg.org/) (`ffmpeg` and `ffprobe` on `PATH`)
+## Quick Start
 
-## Setup
+### Prerequisites
+
+- **Python 3.10+**
+- **[FFmpeg](https://ffmpeg.org/)** with both `ffmpeg` and `ffprobe` on `PATH`
+
+### Install
 
 ```powershell
+git clone https://github.com/Hasti0906/drama-stitcher.git
+cd drama-stitcher
+
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
 .\.venv\Scripts\playwright.exe install chromium
 ```
 
+> [!NOTE]
+> On Windows, you can launch the interactive menu anytime by double-clicking `run.bat` (or pinning it as a Desktop shortcut with `assets/app.ico`).
+
+---
+
 ## Usage
 
-### Interactive Mode (or double-click `run.bat` / Desktop shortcut)
+### 1. Interactive Mode
+
 ```powershell
 .\.venv\Scripts\python.exe -m drama_stitcher
 ```
 
-### Direct CLI Mode
+| Menu Option | Action |
+| :---: | :--- |
+| `[1]` | Download & stitch a single drama URL |
+| `[2]` | Batch Queue — paste multiple URLs or load `queue.txt` |
+| `[3]` | Search drama titles across all supported sites |
+| `[4]` | Manage Site Domains (add/update mirrors or URL patterns) |
+| `[5]` | View Download History |
+| `[6]` | Settings (default quality, auto-cleanup, completion chimes) |
+| `[7]` | Exit |
+
+> [!TIP]
+> While any single download or overnight batch queue is running, press **`H`** to toggle **Hibernate When Done** on or off live—no need to restart the job.
+
+### 2. Direct CLI Mode
+
 ```powershell
 # Download and stitch all episodes
 .\.venv\Scripts\python.exe -m drama_stitcher "https://v2.dramafren.org/?msdb_book=42000031548&msdb_lang=en"
 
-# Download only episodes 1-5 in 720p and keep individual episode files
+# Download episodes 1-5 in 720p and keep individual episode files
 .\.venv\Scripts\python.exe -m drama_stitcher "https://v2.dramafren.org/?msdb_book=42000031548&msdb_lang=en" --episodes 1-5 --quality 720 --keep-episodes
 
-# Process a batch queue from a text file (one URL per line)
-.\.venv\Scripts\python.exe -m drama_stitcher --queue queue.txt
+# Process a batch queue from a text file (one URL per line) and hibernate when done
+.\.venv\Scripts\python.exe -m drama_stitcher --queue queue.txt --hibernate
 
-# Search for a drama title across all supported websites
+# Search for a drama title across all supported sites
 .\.venv\Scripts\python.exe -m drama_stitcher --search "Husky"
 ```
 
-## Managing Mirror / Blocked Domains
+<details>
+<summary><strong>All CLI Flags</strong></summary>
 
-Choose **[2] Manage Site Domains** in the interactive menu, or edit `sites.json` directly:
+| Flag | Description |
+| :--- | :--- |
+| `url` *(positional)* | Drama series URL to download & stitch *(omit to launch interactive menu)* |
+| `--search "<title>"` | Search a drama title across all supported sites |
+| `--queue <file>` | Path to a text file containing one drama URL per line |
+| `--template <name>` | Force a specific adapter (`dramarchive`, `chartdrama`, `dramafren`, `dramatip`, `generic`) |
+| `--episodes <spec>` | Episode selection (e.g., `all`, `1-5`, `1,2,3`) |
+| `--quality <res>` | Preferred video resolution (e.g., `1080`, `720`, `540`) |
+| `--keep-episodes` | Keep individual `ep_XXX.mp4` clips after stitching |
+| `--delete-episodes` | Delete temporary episode clips after verifying the stitched output |
+| `--visible` | Open a visible Playwright browser window instead of headless mode |
+| `--headless` | Force headless browser mode |
+| `--no-sound` | Disable completion chime for this run |
+| `--hibernate` | Hibernate Windows automatically (60s countdown) when finished |
+
+</details>
+
+### 3. Managing Mirror / Blocked Domains
+
+Choose **`[4] Manage Site Domains`** in the interactive menu, or edit `sites.json` directly:
 
 ```json
 {
@@ -80,3 +184,51 @@ Choose **[2] Manage Site Domains** in the interactive menu, or edit `sites.json`
   }
 }
 ```
+
+---
+
+## Project Layout
+
+```text
+drama-stitcher/
+├── drama_stitcher/
+│   ├── __init__.py          # Package metadata & version
+│   ├── __main__.py          # Module entry point (python -m drama_stitcher)
+│   ├── cli.py               # Rich interactive TUI, batch queue & argparse CLI
+│   ├── config.py            # Settings & sites.json domain/template loader
+│   ├── search.py            # Async multi-site title search
+│   ├── browser.py           # Playwright browser helper with ad/overlay blocking
+│   ├── downloader.py        # Concurrent MP4 / HLS downloader with resume
+│   ├── stitcher.py          # Dual ffprobe audit, lossless/GPU FFmpeg stitcher & chapters
+│   ├── history.py           # Duplicate-aware download history
+│   ├── notify.py            # Synthesized acoustic guitar & felt piano chimes
+│   ├── power.py             # Live [H] hotkey Windows hibernate controller
+│   ├── logger.py            # Structured run logging
+│   └── adapters/
+│       ├── base.py          # Shared adapter interface & data models
+│       ├── dramarchive.py   # Zero-browser HTTP/JSON adapter
+│       ├── chartdrama.py    # Zero-browser HTTP/JSON adapter
+│       ├── dramafren.py     # Direct MP4 adapter
+│       ├── dramatip.py      # Playwright HLS/MP4 adapter with DRM & 503 handling
+│       └── generic.py       # Fallback .m3u8 / .mp4 stream sniffer
+├── assets/
+│   ├── app.ico              # Windows shortcut icon
+│   ├── app.png              # Application logo
+│   ├── architecture.svg     # Processing pipeline diagram
+│   └── sounds/              # Guitar & felt piano completion/error chimes
+├── scripts/
+│   ├── make_icon.py         # Icon generator utility
+│   └── make_sounds.py       # Chime synthesizer utility
+├── sites.json               # Decoupled domain & URL-pattern registry
+├── requirements.txt         # Python dependencies
+├── run.bat                  # Windows quick launcher
+├── LICENSE                  # MIT License
+└── README.md                # Project documentation
+```
+
+---
+
+## Disclaimer & License
+
+- Built for **personal, offline hobby viewing** only. Please respect the terms of service and copyright policies of any website you access.
+- Released under the **[MIT License](LICENSE)**.
