@@ -9,8 +9,9 @@ A fast, future-proof Python CLI tool that crawls short-form micro-drama websites
 - **Batch Queue Mode** — Paste multiple links directly or load from `queue.txt` to process dramas one by one, automatically removing completed URLs from `queue.txt` and printing a final summary table.
 - **Dual Quality Audit & Smart Filenames** — Audits every downloaded episode AND the final stitched `.mp4` with `ffprobe`, naming outputs like `Drama Title [Ep 1-60] [720p].mp4`.
 - **Download History & Duplicate Protection** — Saves completed runs in `history.json` and warns before re-downloading a drama (even if the website changed to a mirror domain).
-- **Completion Sound** — Plays a subtle Windows chime when a drama or full batch queue finishes (toggleable in Settings).
-- **Lossless FFmpeg Stitching** — Uses stream copy (`-c copy`) when codecs match (stitches 50–60 episodes in seconds), and automatically normalizes/re-encodes if any clip differs.
+- **Completion Sound** — Plays a warm acoustic guitar or felt piano chime when a drama or full batch queue finishes (selectable & previewable in Settings).
+- **Live Hibernate-When-Done (`[H]` Hotkey)** — Press **`H`** at any time during a running batch or single download to toggle Windows Hibernate ON/OFF without interrupting anything (includes a 60-second cancellable countdown before running `shutdown /h`, plus `--hibernate` CLI flag).
+- **GPU-Accelerated & Lossless FFmpeg Stitching** — Uses stream copy (`-c copy`) when codecs match (stitches 50–60 episodes in seconds), and automatically normalizes mixed-resolution clips using GPU hardware encoding (`NVIDIA NVENC` / `Intel QuickSync` / `AMD AMF` / `Windows MF`, with CPU fallback) and live progress bars.
 - **MP4 Chapter Markers** — Embeds `Episode 1`, `Episode 2`, ... chapters so you can still jump between episodes in VLC or mobile players.
 - **Future-Proof Domain & Mirror Management** — Separates site **templates** (`dramafren`, `dramatip`, `generic`) from **domains** in `sites.json`. If a site moves to a new domain (e.g., `v2.dramafren.org` → `v5.dramafren.su`), URL-structure auto-detection still recognizes it, and you can add/replace domains right from the CLI menu.
 - **Auto-Cleanup Option** — Automatically deletes temporary `ep_001.mp4` clips after verifying the stitched movie (toggleable in Settings).

@@ -44,6 +44,7 @@ from .downloader import DRMProtectedError, detect_drm, download_episode, get_med
 from .history import canonical_series_key, find_in_history, load_history, record_download, save_history
 from .logger import ProcessLogger, sha256_file
 from .notify import play_batch_done, play_drama_done, play_error_tone, resolve_sound_style
+from .power import HibernateWatcher, run_hibernate_countdown
 from .search import SearchHit, search_all_sites
 from .stitcher import StitchReport, stitch_episodes
 
@@ -192,6 +193,7 @@ async def run_drama_pipeline(
     interactive: bool = True,
     batch_mode: bool = False,
     play_sound: bool = True,
+    hibernate_after: bool = False,
 ) -> PipelineResult:
     settings = config["settings"]
     preferred_quality = quality_override or settings.get("preferred_quality", "1080")
@@ -288,6 +290,18 @@ async def run_drama_pipeline(
             f"START | title={series.title} | template={series.template} | "
             f"range={ep_range_label} ({len(selected_episodes)} eps) | url={url}"
         )
+
+        # In single-drama mode, allow pressing [H] anytime during download/stitching to hibernate when done
+        single_hib: HibernateWatcher | None = None
+        if not batch_mode:
+            single_hib = stack.enter_context(
+                HibernateWatcher(console, initial_armed=hibernate_after, enabled=True)
+            )
+            if single_hib.enabled:
+                status_txt = "[yellow]ARMED[/yellow]" if single_hib.armed else "[dim]OFF[/dim]"
+                console.print(
+                    f"[dim]Tip: Press [bold]H[/bold] anytime during download/stitch to toggle Hibernate-when-done (currently {status_txt}).[/dim]"
+                )
 
         # Download episodes (resolve stream right before downloading to avoid token expiry)
         downloaded_files: dict[int, tuple[Path, str]] = {}
@@ -611,12 +625,16 @@ async def run_drama_pipeline(
                     error=f"Missing {len(failed)} episode(s): {missing_nums[:60]}",
                 )
 
+            if single_hib:
+                single_hib.pause()
             console.print(
                 "\n  [cyan][1][/cyan] Retry missing episodes now\n"
                 "  [cyan][2][/cyan] Abort without stitching (keep downloaded episodes to resume later)\n"
                 "  [cyan][3][/cyan] Stitch partial video anyway (will be marked INCOMPLETE)\n"
             )
             action = Prompt.ask("What would you like to do?", choices=["1", "2", "3"], default="1")
+            if single_hib:
+                single_hib.resume()
             if action == "1":
                 retry_eps = [failed[idx][0] for idx in sorted(failed)]
                 await _download_batch(
@@ -681,15 +699,29 @@ async def run_drama_pipeline(
             total=max(1, total),
         )
 
-    with stitch_progress:
-        report: StitchReport = stitch_episodes(
-            ordered_files,
-            final_template_path,
-            series_title=series.title,
-            add_chapters=add_chapters,
-            use_gpu=use_gpu,
-            progress_cb=_on_stitch_progress,
-        )
+    single_hib_armed = bool(single_hib and single_hib.should_hibernate())
+    stitch_hib = (
+        HibernateWatcher(console, initial_armed=single_hib_armed, enabled=True)
+        if not batch_mode
+        else None
+    )
+
+    if stitch_hib:
+        stitch_hib.__enter__()
+    try:
+        with stitch_progress:
+            report: StitchReport = stitch_episodes(
+                ordered_files,
+                final_template_path,
+                series_title=series.title,
+                add_chapters=add_chapters,
+                use_gpu=use_gpu,
+                progress_cb=_on_stitch_progress,
+            )
+    finally:
+        if stitch_hib:
+            single_hib_armed = stitch_hib.should_hibernate()
+            stitch_hib.__exit__(None, None, None)
 
     out_path = report.output_path
     size_mb = out_path.stat().st_size / (1024 * 1024)
@@ -754,7 +786,9 @@ async def run_drama_pipeline(
 
     play_drama_done(sound_style)
 
-    if interactive and not batch_mode and Confirm.ask("Open output folder in File Explorer?", default=True):
+    if not batch_mode and single_hib_armed:
+        run_hibernate_countdown(console, seconds=60)
+    elif interactive and not batch_mode and Confirm.ask("Open output folder in File Explorer?", default=True):
         try:
             os.startfile(str(series_dir))  # type: ignore[attr-defined]
         except Exception:
@@ -778,6 +812,7 @@ async def run_batch_queue(
     visible_browser_override: bool | None = None,
     interactive: bool = True,
     queue_file: Path | None = None,
+    hibernate_after: bool = False,
 ) -> list[PipelineResult]:
     unique_urls = _dedupe_urls(urls)
     if not unique_urls:
@@ -866,41 +901,58 @@ async def run_batch_queue(
             resolved_templates[u] = tpl or "generic"
 
     results: list[PipelineResult] = list(skipped_results)
-    for idx, u in enumerate(active_urls, start=1):
-        console.print(
-            Panel.fit(
-                f"[bold cyan]Batch Item {idx} of {len(active_urls)}[/bold cyan]\n{u}",
-                border_style="cyan",
+    interrupted = False
+
+    with HibernateWatcher(console, initial_armed=hibernate_after, enabled=True) as hib:
+        if hib.enabled:
+            console.print(
+                "[cyan]Tip:[/cyan] Press [bold yellow]H[/bold yellow] at any time while the batch runs "
+                "to toggle [bold]Hibernate-when-done[/bold] ON/OFF!"
             )
-        )
-        try:
-            res = await run_drama_pipeline(
-                u,
-                config,
-                template_override=resolved_templates[u],
-                episode_spec="all",
-                quality_override=quality_override,
-                delete_episodes_override=delete_episodes_override,
-                visible_browser_override=visible_browser_override,
-                interactive=False,
-                batch_mode=True,
-                play_sound=True,
+
+        for idx, u in enumerate(active_urls, start=1):
+            hib_badge = (
+                "[bold yellow]Hibernate: ARMED (press H to cancel)[/bold yellow]"
+                if hib.armed
+                else "[dim]Hibernate: OFF (press H anytime to arm)[/dim]"
             )
-            results.append(res)
-            if (
-                res.status == "completed"
-                and res.output_path is not None
-                and res.output_path.exists()
-            ):
-                q_path = queue_file or (DEFAULT_QUEUE_FILE if DEFAULT_QUEUE_FILE.exists() else None)
-                if q_path and _remove_url_from_queue_file(q_path, u):
-                    console.print(f"[dim]Removed completed URL from {q_path.name}.[/dim]")
-        except KeyboardInterrupt:
-            console.print("\n[yellow]Batch queue interrupted by user.[/yellow]")
-            break
-        except Exception as exc:
-            console.print(f"[bold red]Batch item {idx} failed:[/bold red] {exc}")
-            results.append(PipelineResult(url=u, title=u, status="failed", error=str(exc)[:120]))
+            console.print(
+                Panel.fit(
+                    f"[bold cyan]Batch Item {idx} of {len(active_urls)}[/bold cyan]   {hib_badge}\n{u}",
+                    border_style="cyan",
+                )
+            )
+            try:
+                res = await run_drama_pipeline(
+                    u,
+                    config,
+                    template_override=resolved_templates[u],
+                    episode_spec="all",
+                    quality_override=quality_override,
+                    delete_episodes_override=delete_episodes_override,
+                    visible_browser_override=visible_browser_override,
+                    interactive=False,
+                    batch_mode=True,
+                    play_sound=True,
+                )
+                results.append(res)
+                if (
+                    res.status == "completed"
+                    and res.output_path is not None
+                    and res.output_path.exists()
+                ):
+                    q_path = queue_file or (DEFAULT_QUEUE_FILE if DEFAULT_QUEUE_FILE.exists() else None)
+                    if q_path and _remove_url_from_queue_file(q_path, u):
+                        console.print(f"[dim]Removed completed URL from {q_path.name}.[/dim]")
+            except KeyboardInterrupt:
+                console.print("\n[yellow]Batch queue interrupted by user.[/yellow]")
+                interrupted = True
+                break
+            except Exception as exc:
+                console.print(f"[bold red]Batch item {idx} failed:[/bold red] {exc}")
+                results.append(PipelineResult(url=u, title=u, status="failed", error=str(exc)[:120]))
+
+        should_hib = (not interrupted) and hib.should_hibernate()
 
     # Final batch summary table
     summary = Table(title="Batch Queue Summary", border_style="green")
@@ -936,6 +988,9 @@ async def run_batch_queue(
         play_batch_done(sound_style)
     else:
         play_error_tone(sound_style)
+
+    if should_hib:
+        run_hibernate_countdown(console, seconds=60)
 
     return results
 
@@ -1342,6 +1397,7 @@ def main() -> None:
     parser.add_argument("--visible", action="store_true", help="Open a visible browser window instead of headless mode")
     parser.add_argument("--headless", action="store_true", help="Force headless browser mode")
     parser.add_argument("--no-sound", action="store_true", help="Disable completion sound for this run")
+    parser.add_argument("--hibernate", action="store_true", help="Hibernate Windows automatically when finished")
     args = parser.parse_args()
 
     config = load_config()
@@ -1371,6 +1427,7 @@ def main() -> None:
                 visible_browser_override=vis_override,
                 interactive=False,
                 queue_file=args.queue,
+                hibernate_after=args.hibernate,
             )
         )
         return
@@ -1390,6 +1447,7 @@ def main() -> None:
             visible_browser_override=vis_override,
             interactive=False,
             play_sound=not args.no_sound,
+            hibernate_after=args.hibernate,
         )
     )
 

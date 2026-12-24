@@ -18,6 +18,7 @@ settings.local.json
 history.json
 queue.txt
 redownload_affected.txt
+HIBERNATE_WHEN_DONE
 logs/
 *.log
 .browser_profile/

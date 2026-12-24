@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.panel import Panel
 
 from .config import PROJECT_ROOT
+from .power import pause_active_watcher, resume_active_watcher
 
 console = Console()
 
@@ -194,5 +195,9 @@ class BrowserSession:
                 border_style="yellow",
             )
         )
-        await asyncio.to_thread(input, "Press ENTER once the drama page is loaded in the browser... ")
+        pause_active_watcher()
+        try:
+            await asyncio.to_thread(input, "Press ENTER once the drama page is loaded in the browser... ")
+        finally:
+            resume_active_watcher()
         await self.strip_overlays(page)
