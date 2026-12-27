@@ -33,6 +33,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "domains": ["chartdrama.com", "www.chartdrama.com"],
             "url_patterns": ["/d/", "/p/"],
         },
+        "dramle": {
+            "description": "Dramle 82+ source micro-drama catalog incl. PineDrama (dramle.com)",
+            "domains": ["dramle.com", "www.dramle.com"],
+            "url_patterns": [],
+        },
     },
     "settings": {
         "output_dir": "output",

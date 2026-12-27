@@ -1,26 +1,33 @@
-"""Multi-site drama title search across all supported HTTP-searchable websites."""
+"""Multi-site drama title search across all 5 supported websites."""
 
 from __future__ import annotations
 
 import asyncio
 import html as html_lib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote_plus
 
 import httpx
 
-from .browser import DEFAULT_USER_AGENT
+from .browser import DEFAULT_USER_AGENT, BrowserSession
 
 
 @dataclass
 class SearchHit:
-    site: str  # template name: "dramarchive", "chartdrama", "dramafren"
+    site: str  # template name: "dramle", "dramarchive", "chartdrama", "dramafren", "dramatip"
     title: str
     url: str
     episodes: str = "?"
     extra: str = ""
+
+
+@dataclass
+class SearchSummary:
+    hits: list[SearchHit] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    site_counts: dict[str, int] = field(default_factory=dict)
 
 
 def _primary_domain(config: dict[str, Any], template_name: str, default: str) -> str:
@@ -28,9 +35,63 @@ def _primary_domain(config: dict[str, Any], template_name: str, default: str) ->
     return str(domains[0]).strip() if domains else default
 
 
+async def _search_dramle(
+    query: str, domain: str, limit: int = 12
+) -> tuple[str, list[SearchHit], str | None]:
+    url = f"https://{domain}/search?q={quote_plus(query)}"
+    headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, headers=headers) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            text = resp.text
+
+        hits: list[SearchHit] = []
+        seen_urls: set[str] = set()
+        cards = re.findall(r'<a[^>]*data-series-card="true"[^>]*>.*?</a>', text, re.S | re.I)
+        for card in cards:
+            href_m = re.search(r'href="(/series/[^"]+)"', card)
+            title_m = re.search(r"<h2[^>]*>(.*?)</h2>", card, re.S | re.I)
+            if not href_m or not title_m:
+                continue
+            href = f"https://{domain}{html_lib.unescape(href_m.group(1)).strip()}"
+            title = html_lib.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
+            if not title or href in seen_urls:
+                continue
+            seen_urls.add(href)
+
+            ep_m = re.search(r'data-ep="true"[^>]*>(.*?)</span>', card, re.S | re.I)
+            ep_str = (
+                html_lib.unescape(re.sub(r"<[^>]+>", "", ep_m.group(1))).strip()
+                if ep_m
+                else "?"
+            )
+            lang_m = re.search(r"data-tag[^>]*>(.*?)</span>", card, re.S | re.I)
+            lang_str = (
+                html_lib.unescape(re.sub(r"<[^>]+>", "", lang_m.group(1))).strip()
+                if lang_m
+                else ""
+            )
+
+            hits.append(
+                SearchHit(
+                    site="dramle",
+                    title=title,
+                    url=href,
+                    episodes=ep_str or "?",
+                    extra=lang_str,
+                )
+            )
+            if len(hits) >= limit:
+                break
+        return "dramle", hits, None
+    except Exception as exc:
+        return "dramle", [], f"dramle: {exc}"
+
+
 async def _search_dramarchive(
     query: str, domain: str, limit: int = 12
-) -> tuple[list[SearchHit], str | None]:
+) -> tuple[str, list[SearchHit], str | None]:
     url = f"https://{domain}/api/search?q={quote_plus(query)}&lang=en"
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
     try:
@@ -46,23 +107,24 @@ async def _search_dramarchive(
                 continue
             ep_cnt = item.get("episodeCount")
             plat = str(item.get("platform") or "").strip()
+            extra = f"{plat} (DRM!)" if plat.lower() == "storeel" else plat
             hits.append(
                 SearchHit(
                     site="dramarchive",
                     title=title,
                     url=f"https://{domain}/series/{slug}",
                     episodes=f"{ep_cnt} eps" if ep_cnt else "?",
-                    extra=plat,
+                    extra=extra,
                 )
             )
-        return hits, None
+        return "dramarchive", hits, None
     except Exception as exc:
-        return [], f"dramarchive: {exc}"
+        return "dramarchive", [], f"dramarchive: {exc}"
 
 
 async def _search_chartdrama(
     query: str, domain: str, limit: int = 12
-) -> tuple[list[SearchHit], str | None]:
+) -> tuple[str, list[SearchHit], str | None]:
     url = f"https://{domain}/api/series?q={quote_plus(query)}&page=1&limit={limit}"
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
     try:
@@ -87,29 +149,34 @@ async def _search_chartdrama(
                     extra=f"src #{src}" if src else "",
                 )
             )
-        return hits, None
+        return "chartdrama", hits, None
     except Exception as exc:
-        return [], f"chartdrama: {exc}"
+        return "chartdrama", [], f"chartdrama: {exc}"
 
 
 async def _search_dramafren(
     query: str, domain: str, limit: int = 12
-) -> tuple[list[SearchHit], str | None]:
+) -> tuple[str, list[SearchHit], str | None]:
     url = f"https://{domain}/?msdb_catalog=1&s={quote_plus(query)}"
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
+    card_pattern = re.compile(
+        r'<article[^>]*class="[^"]*msdb-card[^"]*"[^>]*>.*?<a[^>]*href="([^"]*msdb_book=\d+[^"]*)"[^>]*>.*?<h2[^>]*>(.*?)</h2>',
+        re.S | re.I,
+    )
     try:
+        text = ""
         async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, headers=headers) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            text = resp.text
+            # One retry in case the WordPress upstream catalog search hiccups transiently
+            for attempt in range(2):
+                resp = await client.get(url)
+                resp.raise_for_status()
+                text = resp.text
+                if "msdb-card" in text or attempt == 1:
+                    break
+                await asyncio.sleep(0.8)
 
         hits: list[SearchHit] = []
         seen_urls: set[str] = set()
-        # Parse <article class="msdb-card"><a href="...msdb_book=...">...<h2>Title</h2>
-        card_pattern = re.compile(
-            r'<article[^>]*class="[^"]*msdb-card[^"]*"[^>]*>.*?<a[^>]*href="([^"]*msdb_book=\d+[^"]*)"[^>]*>.*?<h2[^>]*>(.*?)</h2>',
-            re.S | re.I,
-        )
         for raw_href, raw_title in card_pattern.findall(text):
             href = html_lib.unescape(raw_href).strip()
             title = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
@@ -127,24 +194,221 @@ async def _search_dramafren(
             )
             if len(hits) >= limit:
                 break
-        return hits, None
+        return "dramafren", hits, None
     except Exception as exc:
-        return [], f"dramafren: {exc}"
+        return "dramafren", [], f"dramafren: {exc}"
 
 
-def _relevance_score(hit: SearchHit, query: str) -> tuple[int, int]:
+def _parse_dramatip_cards_html(html_text: str, domain: str, limit: int) -> list[SearchHit]:
+    hits: list[SearchHit] = []
+    seen_urls: set[str] = set()
+    articles = re.findall(r"<article[^>]*>.*?</article>", html_text, re.S | re.I)
+    for art in articles:
+        href_m = re.search(r'href="(/series/[^"]+)"', art)
+        title_m = re.search(r"<h2[^>]*>(.*?)</h2>", art, re.S | re.I)
+        if not href_m or not title_m:
+            continue
+        href = f"https://{domain}{html_lib.unescape(href_m.group(1)).strip()}"
+        title = html_lib.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
+        if not title or href in seen_urls:
+            continue
+        seen_urls.add(href)
+
+        ep_m = re.search(r"\bEP\s*\d+\b", art, re.I)
+        ep_str = ep_m.group(0).upper() if ep_m else "?"
+
+        img_m = re.search(r'<img[^>]*src="([^"]+)"', art, re.I)
+        img_src = (img_m.group(1) if img_m else "").lower()
+        if "storeel.app" in img_src:
+            extra = "StoreEl (DRM!)"
+        else:
+            lang_m = re.search(r'class="[^"]*rounded-full[^"]*"[^>]*>(.*?)</span>', art, re.S | re.I)
+            extra = (
+                html_lib.unescape(re.sub(r"<[^>]+>", "", lang_m.group(1))).strip()
+                if lang_m
+                else ""
+            )
+
+        hits.append(
+            SearchHit(
+                site="dramatip",
+                title=title,
+                url=href,
+                episodes=ep_str,
+                extra=extra,
+            )
+        )
+        if len(hits) >= limit:
+            break
+    return hits
+
+
+async def search_dramatip_site(
+    query: str,
+    config: dict[str, Any],
+    *,
+    limit: int = 12,
+    visible_browser: bool = True,
+) -> tuple[list[SearchHit], str | None]:
+    """Search DramaTip (tries fast HTTP first, then falls back to Playwright browser session)."""
+    domain = _primary_domain(config, "dramatip", "dramatip.net")
+    search_url = f"https://{domain}/search?q={quote_plus(query)}"
+    headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
+
+    # 1. Fast HTTP attempt (works immediately if a mirror doesn't enforce Cloudflare)
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=8.0, headers=headers) as client:
+            resp = await client.get(search_url)
+            if resp.status_code == 200 and "just a moment" not in resp.text.lower():
+                hits = _parse_dramatip_cards_html(resp.text, domain, limit)
+                if hits or "no results" in resp.text.lower() or "<article" in resp.text.lower():
+                    return hits, None
+    except Exception:
+        pass
+
+    # 2. Browser-backed search (reuses .browser_profile when visible_browser=True)
+    try:
+        async with BrowserSession(headless=not visible_browser) as session:
+            page = await session.new_clean_page(allowed_host=domain)
+            resp = await page.goto(search_url, wait_until="load", timeout=35_000)
+            if resp and resp.status in (429, 503):
+                await asyncio.sleep(8)
+                await page.goto(search_url, wait_until="load", timeout=35_000)
+
+            await session.strip_overlays(page)
+            await session.wait_for_human_if_needed(page, domain)
+
+            # Wait briefly for Suspense-streamed search cards to appear
+            try:
+                await page.wait_for_selector('main article a[href^="/series/"]', timeout=8_000)
+            except Exception:
+                pass
+
+            raw_cards = await page.eval_on_selector_all(
+                "main article",
+                """els => els.map(el => {
+                    const a = el.querySelector('a[href^="/series/"]');
+                    const h2 = el.querySelector('h2');
+                    const img = el.querySelector('img');
+                    const ep = Array.from(el.querySelectorAll('span')).find(s => /^EP\\s*\\d+/i.test((s.textContent || '').trim()));
+                    const lang = el.querySelector('span.rounded-full');
+                    return {
+                        href: a ? (a.getAttribute('href') || '') : '',
+                        title: h2 ? (h2.textContent || '').trim() : '',
+                        imgSrc: img ? (img.getAttribute('src') || '') : '',
+                        ep: ep ? (ep.textContent || '').trim() : '',
+                        lang: lang ? (lang.textContent || '').trim() : '',
+                    };
+                })""",
+            )
+
+            hits: list[SearchHit] = []
+            seen_urls: set[str] = set()
+            for c in raw_cards:
+                href_rel = str(c.get("href") or "").strip()
+                title = str(c.get("title") or "").strip()
+                if not href_rel or not title:
+                    continue
+                full_url = f"https://{domain}{href_rel}" if href_rel.startswith("/") else href_rel
+                if full_url in seen_urls:
+                    continue
+                seen_urls.add(full_url)
+                img_src = str(c.get("imgSrc") or "").lower()
+                if "storeel.app" in img_src:
+                    extra = "StoreEl (DRM!)"
+                else:
+                    extra = str(c.get("lang") or "").strip()
+                hits.append(
+                    SearchHit(
+                        site="dramatip",
+                        title=title,
+                        url=full_url,
+                        episodes=str(c.get("ep") or "?").strip() or "?",
+                        extra=extra,
+                    )
+                )
+                if len(hits) >= limit:
+                    break
+            return hits, None
+    except Exception as exc:
+        return [], f"dramatip: {exc}"
+
+
+def _relevance_score(hit: SearchHit, query: str) -> tuple[int, int, float, int]:
     q = query.lower().strip()
     t = hit.title.lower().strip()
+    q_words = [w for w in re.findall(r"[a-z0-9]+", q) if len(w) > 1]
+    t_words = set(re.findall(r"[a-z0-9]+", t))
+    matched = sum(1 for w in q_words if w in t_words or w in t)
+    ratio = (matched / len(q_words)) if q_words else 0.0
+
     if t == q:
         rank = 0
     elif q in t:
         rank = 1
+    elif q_words and ratio >= 0.6:
+        rank = 2
+    elif matched > 0:
+        rank = 3
     else:
-        q_words = [w for w in re.findall(r"[a-z0-9]+", q) if len(w) > 1]
-        matched = sum(1 for w in q_words if w in t)
-        rank = 2 if q_words and matched >= max(1, len(q_words) // 2) else 3
-    site_pref = {"dramarchive": 0, "dramafren": 1, "chartdrama": 2}.get(hit.site, 3)
-    return (rank, site_pref)
+        rank = 4
+
+    is_drm = 1 if "drm" in hit.extra.lower() else 0
+    site_pref = {
+        "dramle": 0,
+        "dramarchive": 1,
+        "dramafren": 2,
+        "chartdrama": 3,
+        "dramatip": 4,
+    }.get(hit.site, 5)
+    return (rank, is_drm, -ratio, site_pref)
+
+
+async def search_http_sites(
+    query: str,
+    config: dict[str, Any],
+    exclude_sites: set[str] | None = None,
+    limit_per_site: int = 10,
+) -> SearchSummary:
+    """Search fast pure-HTTP sites (Dramle, DramArchive, ChartDrama, DramaFren) concurrently."""
+    exclude = exclude_sites or set()
+    tasks = []
+    if "dramle" not in exclude:
+        tasks.append(
+            _search_dramle(query, _primary_domain(config, "dramle", "dramle.com"), limit_per_site)
+        )
+    if "dramarchive" not in exclude:
+        tasks.append(
+            _search_dramarchive(
+                query, _primary_domain(config, "dramarchive", "dramarchive.com"), limit_per_site
+            )
+        )
+    if "chartdrama" not in exclude:
+        tasks.append(
+            _search_chartdrama(
+                query, _primary_domain(config, "chartdrama", "chartdrama.com"), limit_per_site
+            )
+        )
+    if "dramafren" not in exclude:
+        tasks.append(
+            _search_dramafren(
+                query, _primary_domain(config, "dramafren", "v2.dramafren.org"), limit_per_site
+            )
+        )
+
+    summary = SearchSummary()
+    if not tasks:
+        return summary
+
+    results = await asyncio.gather(*tasks)
+    for site_name, hits, warn in results:
+        summary.site_counts[site_name] = len(hits)
+        summary.hits.extend(hits)
+        if warn:
+            summary.warnings.append(warn)
+
+    summary.hits.sort(key=lambda h: _relevance_score(h, query))
+    return summary
 
 
 async def search_all_sites(
@@ -152,36 +416,32 @@ async def search_all_sites(
     config: dict[str, Any],
     exclude_sites: set[str] | None = None,
     limit_per_site: int = 10,
-) -> tuple[list[SearchHit], list[str]]:
-    """Search DramArchive, DramaFren, and ChartDrama concurrently.
+    include_browser_sites: bool = True,
+    visible_browser: bool | None = None,
+) -> SearchSummary:
+    """Search ALL supported sites (Dramle, DramArchive, ChartDrama, DramaFren, and DramaTip).
 
-    Returns (sorted_hits, warnings).
+    Returns a SearchSummary with sorted hits, warnings, and per-site result counts.
     """
     exclude = exclude_sites or set()
-    tasks = []
-    if "dramarchive" not in exclude:
-        tasks.append(
-            _search_dramarchive(query, _primary_domain(config, "dramarchive", "dramarchive.com"), limit_per_site)
-        )
-    if "dramafren" not in exclude:
-        tasks.append(
-            _search_dramafren(query, _primary_domain(config, "dramafren", "v2.dramafren.org"), limit_per_site)
-        )
-    if "chartdrama" not in exclude:
-        tasks.append(
-            _search_chartdrama(query, _primary_domain(config, "chartdrama", "chartdrama.com"), limit_per_site)
-        )
+    vis = (
+        visible_browser
+        if visible_browser is not None
+        else bool(config.get("settings", {}).get("visible_browser", False))
+    )
 
-    if not tasks:
-        return [], []
+    summary = await search_http_sites(
+        query, config, exclude_sites=exclude, limit_per_site=limit_per_site
+    )
 
-    results = await asyncio.gather(*tasks)
-    all_hits: list[SearchHit] = []
-    warnings: list[str] = []
-    for hits, warn in results:
-        all_hits.extend(hits)
-        if warn:
-            warnings.append(warn)
+    if include_browser_sites and "dramatip" not in exclude:
+        dt_hits, dt_warn = await search_dramatip_site(
+            query, config, limit=limit_per_site, visible_browser=vis
+        )
+        summary.site_counts["dramatip"] = len(dt_hits)
+        summary.hits.extend(dt_hits)
+        if dt_warn:
+            summary.warnings.append(dt_warn)
 
-    all_hits.sort(key=lambda h: _relevance_score(h, query))
-    return all_hits, warnings
+    summary.hits.sort(key=lambda h: _relevance_score(h, query))
+    return summary

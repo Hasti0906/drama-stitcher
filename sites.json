@@ -40,6 +40,14 @@
         "/d/",
         "/p/"
       ]
+    },
+    "dramle": {
+      "description": "Dramle 82+ source micro-drama catalog incl. PineDrama (dramle.com)",
+      "domains": [
+        "dramle.com",
+        "www.dramle.com"
+      ],
+      "url_patterns": []
     }
   },
   "settings": {
@@ -49,7 +57,7 @@
     "add_chapters": true,
     "max_concurrent_downloads": 3,
     "visible_browser": true,
-    "completion_sound": "guitar",
+    "completion_sound": "piano",
     "use_gpu_encoding": true
   }
 }

@@ -41,8 +41,8 @@ I built **Drama Stitcher** as a personal-use local media pipeline to turn fragme
 ## Key Features
 
 ### Discovery & Resilience
-- **Decoupled Adapter & Mirror Architecture (`sites.json`):** Separates scraping **templates** (`dramarchive`, `chartdrama`, `dramafren`, `dramatip`, `generic`) from mutable **domains**. If a site moves to a new mirror (e.g., `v2.dramafren.org` → `v5.dramafren.su`), URL-structure auto-detection still recognizes it, and domains can be added or swapped directly from the CLI.
-- **Multi-Site Async Title Search & Backup Recovery:** Search a title across `dramarchive.com`, `v2.dramafren.org`, and `chartdrama.com` simultaneously (`[3]` in the menu or `--search "title"`), with automatic backup search suggestions if a source fails or is DRM-protected.
+- **Decoupled Adapter & Mirror Architecture (`sites.json`):** Separates scraping **templates** (`dramle`, `dramarchive`, `chartdrama`, `dramafren`, `dramatip`, `generic`) from mutable **domains**. If a site moves to a new mirror (e.g., `v2.dramafren.org` → `v5.dramafren.su`), URL-structure auto-detection still recognizes it, and domains can be added or swapped directly from the CLI.
+- **Multi-Site Async Title Search & Backup Recovery:** Search a title across **all 5 supported sites** (`dramle.com`, `dramarchive.com`, `chartdrama.com`, `v2.dramafren.org`, and `dramatip.net`) simultaneously (`[3]` in the menu or `--search "title"`), with per-site result counts, upfront `StoreEl (DRM!)` tagging, and automatic backup search suggestions if a source fails or is DRM-protected.
 - **Ad & Overlay Protection:** Blocks ad/scareware network requests and strips transparent click-jacking overlays during Playwright crawling.
 
 ### High-Speed Video & Audio Pipeline
@@ -78,6 +78,7 @@ I built **Drama Stitcher** as a personal-use local media pipeline to turn fragme
 
 | Template | Example URL | Delivery Mechanism |
 | :--- | :--- | :--- |
+| `dramle` | `https://dramle.com/series/<slug>` | 82+ sources incl. PineDrama & DramaWave — Direct MP4 & 1080p HLS |
 | `dramarchive` | `https://dramarchive.com/series/<slug>` | Pure HTTP/JSON API *(zero browser)* — MP4 & HLS |
 | `chartdrama` | `https://chartdrama.com/d/<id>/<slug>` | Pure HTTP/JSON API *(zero browser)* — HLS `.m3u8` |
 | `dramafren` | `https://v2.dramafren.org/?msdb_book=...&msdb_lang=en` | Direct MP4 (`1080p` / `720p` / `540p`) |
@@ -154,7 +155,7 @@ python -m venv .venv
 | `url` *(positional)* | Drama series URL to download & stitch *(omit to launch interactive menu)* |
 | `--search "<title>"` | Search a drama title across all supported sites |
 | `--queue <file>` | Path to a text file containing one drama URL per line |
-| `--template <name>` | Force a specific adapter (`dramarchive`, `chartdrama`, `dramafren`, `dramatip`, `generic`) |
+| `--template <name>` | Force a specific adapter (`dramle`, `dramarchive`, `chartdrama`, `dramafren`, `dramatip`, `generic`) |
 | `--episodes <spec>` | Episode selection (e.g., `all`, `1-5`, `1,2,3`) |
 | `--quality <res>` | Preferred video resolution (e.g., `1080`, `720`, `540`) |
 | `--keep-episodes` | Keep individual `ep_XXX.mp4` clips after stitching |
@@ -206,6 +207,7 @@ drama-stitcher/
 │   ├── logger.py            # Structured run logging
 │   └── adapters/
 │       ├── base.py          # Shared adapter interface & data models
+│       ├── dramle.py        # 82+ source adapter (PineDrama, DramaWave, MP4 & HLS)
 │       ├── dramarchive.py   # Zero-browser HTTP/JSON adapter
 │       ├── chartdrama.py    # Zero-browser HTTP/JSON adapter
 │       ├── dramafren.py     # Direct MP4 adapter

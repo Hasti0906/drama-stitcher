@@ -5,6 +5,7 @@ from .chartdrama import ChartdramaAdapter
 from .dramafren import DramafrenAdapter
 from .dramarchive import DramarchiveAdapter
 from .dramatip import DramatipAdapter
+from .dramle import DramleAdapter
 from .generic import GenericAdapter
 
 ADAPTERS: dict[str, type[SiteAdapter]] = {
@@ -12,6 +13,7 @@ ADAPTERS: dict[str, type[SiteAdapter]] = {
     "dramatip": DramatipAdapter,
     "dramarchive": DramarchiveAdapter,
     "chartdrama": ChartdramaAdapter,
+    "dramle": DramleAdapter,
     "generic": GenericAdapter,
 }
 

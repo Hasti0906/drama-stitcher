@@ -45,7 +45,7 @@ from .history import canonical_series_key, find_in_history, load_history, record
 from .logger import ProcessLogger, sha256_file
 from .notify import play_batch_done, play_drama_done, play_error_tone, resolve_sound_style
 from .power import HibernateWatcher, run_hibernate_countdown
-from .search import SearchHit, search_all_sites
+from .search import SearchHit, SearchSummary, search_all_sites, search_dramatip_site, search_http_sites
 from .stitcher import StitchReport, stitch_episodes
 
 console = Console()
@@ -1228,25 +1228,71 @@ def _guess_title_from_url(url: str) -> str:
     return ""
 
 
-def _render_search_results(query: str, hits: list[SearchHit], warnings: list[str]) -> None:
-    if warnings:
-        for w in warnings:
+def _render_search_results(query: str, summary: SearchSummary) -> None:
+    if summary.site_counts:
+        breakdown = " · ".join(
+            f"[bold magenta]{site}[/bold magenta] ([cyan]{cnt}[/cyan])"
+            for site, cnt in summary.site_counts.items()
+        )
+        console.print(f"\n[dim]Searched {len(summary.site_counts)} site(s):[/dim] {breakdown}")
+
+    if summary.warnings:
+        for w in summary.warnings:
             console.print(f"[dim yellow]Search notice: {w}[/dim yellow]")
-    if not hits:
+    if not summary.hits:
         console.print(f"\n[yellow]No matches found for '{query}' across supported sites.[/yellow]")
         return
 
-    table = Table(title=f"Search Results for '{query}' ({len(hits)} found)", border_style="cyan")
+    table = Table(title=f"Search Results for '{query}' ({len(summary.hits)} found)", border_style="cyan")
     table.add_column("#", style="cyan", justify="right")
     table.add_column("Site", style="bold magenta")
     table.add_column("Title", style="bold white")
     table.add_column("Episodes", style="green")
     table.add_column("Info", style="dim")
 
-    for i, h in enumerate(hits, start=1):
-        table.add_row(str(i), h.site, h.title[:52], h.episodes, h.extra[:22])
+    for i, h in enumerate(summary.hits, start=1):
+        info_txt = f"[bold red]{h.extra}[/bold red]" if "drm" in h.extra.lower() else h.extra[:22]
+        table.add_row(str(i), h.site, h.title[:52], h.episodes, info_txt)
     console.print()
     console.print(table)
+
+
+async def _run_full_search_ui(
+    query: str,
+    config: dict[str, Any],
+    *,
+    exclude_sites: set[str] | None = None,
+    visible_browser_override: bool | None = None,
+) -> SearchSummary:
+    exclude = exclude_sites or set()
+    vis = (
+        visible_browser_override
+        if visible_browser_override is not None
+        else bool(config.get("settings", {}).get("visible_browser", False))
+    )
+
+    with console.status(
+        f"[bold cyan]Searching Dramle, DramArchive, ChartDrama & DramaFren for '{query}'...[/bold cyan]"
+    ):
+        summary = await search_http_sites(query, config, exclude_sites=exclude)
+
+    if "dramatip" not in exclude:
+        if vis:
+            console.print(f"[bold cyan]Also searching DramaTip (browser) for '{query}'...[/bold cyan]")
+            dt_hits, dt_warn = await search_dramatip_site(query, config, limit=10, visible_browser=True)
+        else:
+            with console.status(f"[bold cyan]Also searching DramaTip for '{query}'...[/bold cyan]"):
+                dt_hits, dt_warn = await search_dramatip_site(query, config, limit=10, visible_browser=False)
+
+        summary.site_counts["dramatip"] = len(dt_hits)
+        summary.hits.extend(dt_hits)
+        if dt_warn:
+            summary.warnings.append(dt_warn)
+
+        from .search import _relevance_score
+        summary.hits.sort(key=lambda h: _relevance_score(h, query))
+
+    return summary
 
 
 def search_menu(
@@ -1256,14 +1302,14 @@ def search_menu(
 ) -> None:
     query = (initial_query or "").strip()
     if not query:
-        query = Prompt.ask("\nEnter drama title to search across all sites").strip()
+        query = Prompt.ask("\nEnter drama title to search across all 5 sites").strip()
     if not query:
         return
 
-    with console.status(f"[bold cyan]Searching DramArchive, DramaFren, and ChartDrama for '{query}'...[/bold cyan]"):
-        hits, warnings = asyncio.run(search_all_sites(query, config, exclude_sites=exclude_sites))
+    summary = asyncio.run(_run_full_search_ui(query, config, exclude_sites=exclude_sites))
 
-    _render_search_results(query, hits, warnings)
+    _render_search_results(query, summary)
+    hits = summary.hits
     if not hits:
         return
 
@@ -1306,7 +1352,7 @@ def interactive_loop() -> None:
     console.print(
         Panel.fit(
             f"[bold cyan]Drama Stitcher[/bold cyan] [dim]v{__version__}[/dim]\n"
-            "[white]Paste URLs or search across DramArchive, ChartDrama, DramaFren & DramaTip[/white]",
+            "[white]Paste URLs or search across Dramle, DramArchive, ChartDrama, DramaFren & DramaTip[/white]",
             border_style="cyan",
         )
     )
@@ -1405,9 +1451,11 @@ def main() -> None:
     vis_override = True if args.visible else (False if args.headless else None)
 
     if args.search:
-        hits, warnings = asyncio.run(search_all_sites(args.search, config))
-        _render_search_results(args.search, hits, warnings)
-        for i, h in enumerate(hits, start=1):
+        summary = asyncio.run(
+            _run_full_search_ui(args.search, config, visible_browser_override=vis_override)
+        )
+        _render_search_results(args.search, summary)
+        for i, h in enumerate(summary.hits, start=1):
             console.print(f"  [dim][{i}][/dim] {h.url}")
         return
 

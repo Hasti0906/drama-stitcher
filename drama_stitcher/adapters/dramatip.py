@@ -210,7 +210,7 @@ class DramatipAdapter(SiteAdapter):
                 if any("/source/storeel" in h for h in source_hrefs):
                     raise DRMProtectedError(
                         f"'{title}' is sourced from StoreEl on {host} (Aliyun Private Encryption DRM) "
-                        "and cannot be downloaded from this site. Try searching DramArchive or ChartDrama!",
+                        "and cannot be downloaded from this site. Try searching Dramle, DramArchive, ChartDrama, or DramaFren!",
                         series_title=title,
                     )
             except DRMProtectedError:
