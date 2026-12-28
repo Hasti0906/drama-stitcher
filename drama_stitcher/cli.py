@@ -1246,7 +1246,7 @@ def settings_menu(config: dict[str, Any]) -> None:
                 "[dim]Enter site names in your preferred order (comma-separated).[/dim]"
             )
             raw_prio = Prompt.ask("Site priority", default=", ".join(cur_prio)).strip()
-            valid_sites = {"dramarchive", "dramatip", "chartdrama", "dramafren", "dramle"}
+            valid_sites = {"dramarchive", "dramatip", "chartdrama", "dramakizz", "dramafren"}
             picked_prio = [p.strip().lower() for p in raw_prio.split(",") if p.strip().lower() in valid_sites]
             # Deduplicate while preserving order and append any omitted sites at the end
             final_prio: list[str] = []
@@ -1280,7 +1280,7 @@ def _append_url_to_queue_file(path: Path, url: str) -> bool:
 
 
 def _guess_title_from_url(url: str) -> str:
-    m = re.search(r"/(?:series|watch|d|p)/(?:\d+/)?([^/?#]+)", url)
+    m = re.search(r"/(?:series|watch|drama|d|p)/(?:\d+/)?([^/?#]+)", url)
     if m:
         slug = re.sub(r"-\d{6,}$", "", m.group(1))
         return slug.replace("-", " ").replace("_", " ").strip().title()
@@ -1337,7 +1337,7 @@ async def _run_full_search_ui(
     )
 
     with console.status(
-        f"[bold cyan]Searching DramArchive, ChartDrama, DramaFren & Dramle for '{query}'...[/bold cyan]"
+        f"[bold cyan]Searching DramArchive, ChartDrama, DramaKizz & DramaFren for '{query}'...[/bold cyan]"
     ):
         summary = await search_http_sites(query, config, exclude_sites=exclude)
 
@@ -1417,7 +1417,7 @@ def interactive_loop() -> None:
     console.print(
         Panel.fit(
             f"[bold cyan]Drama Stitcher[/bold cyan] [dim]v{__version__}[/dim]\n"
-            "[white]Paste URLs or search across DramArchive, DramaTip, ChartDrama, DramaFren & Dramle[/white]",
+            "[white]Paste URLs or search across DramArchive, DramaTip, ChartDrama, DramaKizz & DramaFren[/white]",
             border_style="cyan",
         )
     )

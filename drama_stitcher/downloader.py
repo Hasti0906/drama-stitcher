@@ -173,7 +173,7 @@ async def download_direct_mp4(
                 part.unlink(missing_ok=True)
                 raise DRMProtectedError(
                     "Downloaded episode has audio only (video track is encrypted or unreadable). "
-                    "Try searching DramArchive, Dramle, ChartDrama, or DramaFren!"
+                    "Try searching DramArchive, DramaKizz, ChartDrama, or DramaFren!"
                 )
             if dur > 1.0 and has_video:
                 part.replace(dest)
@@ -212,7 +212,7 @@ def _check_playlist_encryption(playlist_text: str) -> None:
         if "METHOD=SAMPLE-AES" in upper or "WIDEVINE" in upper or "FAIRPLAY" in upper or "PLAYREADY" in upper:
             raise DRMProtectedError(
                 "This episode uses HLS DRM (SAMPLE-AES / Widevine / FairPlay) and cannot be downloaded "
-                "from this site. Try searching DramArchive, Dramle, ChartDrama, or DramaFren!"
+                "from this site. Try searching DramArchive, DramaKizz, ChartDrama, or DramaFren!"
             )
         uri_m = re.search(r'URI="([^"]+)"', s, re.I)
         if uri_m:
@@ -222,7 +222,7 @@ def _check_playlist_encryption(playlist_text: str) -> None:
             if (has_scheme and not is_http) or "offline-key" in uri.lower():
                 raise DRMProtectedError(
                     f"This episode uses proprietary HLS encryption ({uri[:48]}) and cannot be downloaded "
-                    "from this site. Try searching DramArchive, Dramle, ChartDrama, or DramaFren!"
+                    "from this site. Try searching DramArchive, DramaKizz, ChartDrama, or DramaFren!"
                 )
 
 
@@ -292,7 +292,7 @@ def _validate_hls_output(tmp_out: Path, expected_duration: float | None) -> tupl
         tmp_out.unlink(missing_ok=True)
         raise DRMProtectedError(
             "Downloaded episode has audio only (video track is custom-encrypted or unreadable). "
-            "Try searching Dramle, DramArchive, ChartDrama, or DramaFren!"
+            "Try searching DramArchive, DramaKizz, ChartDrama, or DramaFren!"
         )
     if not (dur > 1.0 and has_video):
         tmp_out.unlink(missing_ok=True)

@@ -11,23 +11,28 @@ from urllib.parse import quote_plus
 
 import httpx
 
+from .adapters.dramakizz import call_server_fn, get_web_free_providers
 from .browser import DEFAULT_USER_AGENT, BrowserSession
-
 
 DEFAULT_SITE_PRIORITY: list[str] = [
     "dramarchive",
     "dramatip",
     "chartdrama",
+    "dramakizz",
     "dramafren",
-    "dramle",
 ]
 
 
 def get_site_priority(config: dict[str, Any] | None = None) -> list[str]:
-    """Return ordered list of site template names by user preference."""
+    """Return ordered list of active site template names by user preference."""
+    allowed = set(DEFAULT_SITE_PRIORITY)
     raw = (config or {}).get("settings", {}).get("site_priority")
     if isinstance(raw, list) and raw:
-        cleaned = [str(s).strip().lower() for s in raw if str(s).strip()]
+        cleaned = [
+            str(s).strip().lower()
+            for s in raw
+            if str(s).strip().lower() in allowed
+        ]
         for site in DEFAULT_SITE_PRIORITY:
             if site not in cleaned:
                 cleaned.append(site)
@@ -37,7 +42,7 @@ def get_site_priority(config: dict[str, Any] | None = None) -> list[str]:
 
 @dataclass
 class SearchHit:
-    site: str  # template name: "dramle", "dramarchive", "chartdrama", "dramafren", "dramatip"
+    site: str  # template name: "dramarchive", "dramatip", "chartdrama", "dramakizz", "dramafren"
     title: str
     url: str
     episodes: str = "?"
@@ -56,58 +61,70 @@ def _primary_domain(config: dict[str, Any], template_name: str, default: str) ->
     return str(domains[0]).strip() if domains else default
 
 
-async def _search_dramle(
+async def _search_dramakizz(
     query: str, domain: str, limit: int = 12
 ) -> tuple[str, list[SearchHit], str | None]:
-    url = f"https://{domain}/search?q={quote_plus(query)}"
-    headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
+    origin = f"https://{domain}"
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, headers=headers) as client:
-            resp = await client.get(url)
-            resp.raise_for_status()
-            text = resp.text
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+            free_provs = await get_web_free_providers(origin, client)
+
+            rate_limited = False
+
+            async def _search_one_prov(prov: str) -> list[SearchHit]:
+                nonlocal rate_limited
+                try:
+                    res = await call_server_fn(
+                        origin,
+                        "search",
+                        method="GET",
+                        data={"q": query, "provider": prov, "page": 1},
+                        client=client,
+                        referer=f"{origin}/search",
+                    )
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code == 429:
+                        rate_limited = True
+                    return []
+                except Exception:
+                    return []
+
+                if not isinstance(res, dict):
+                    return []
+                out: list[SearchHit] = []
+                for item in (res.get("items") or [])[:5]:
+                    if not isinstance(item, dict):
+                        continue
+                    slug = str(item.get("slug") or "").strip()
+                    title = str(item.get("title") or "").strip()
+                    if not slug or not title:
+                        continue
+                    ep_lbl = str(item.get("progressLabel") or "?").strip()
+                    out.append(
+                        SearchHit(
+                            site="dramakizz",
+                            title=title,
+                            url=f"{origin}/drama/{slug}?provider={prov}",
+                            episodes=ep_lbl or "?",
+                            extra=prov,
+                        )
+                    )
+                return out
+
+            prov_results = await asyncio.gather(*(_search_one_prov(p) for p in free_provs))
 
         hits: list[SearchHit] = []
         seen_urls: set[str] = set()
-        cards = re.findall(r'<a[^>]*data-series-card="true"[^>]*>.*?</a>', text, re.S | re.I)
-        for card in cards:
-            href_m = re.search(r'href="(/series/[^"]+)"', card)
-            title_m = re.search(r"<h2[^>]*>(.*?)</h2>", card, re.S | re.I)
-            if not href_m or not title_m:
-                continue
-            href = f"https://{domain}{html_lib.unescape(href_m.group(1)).strip()}"
-            title = html_lib.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
-            if not title or href in seen_urls:
-                continue
-            seen_urls.add(href)
-
-            ep_m = re.search(r'data-ep="true"[^>]*>(.*?)</span>', card, re.S | re.I)
-            ep_str = (
-                html_lib.unescape(re.sub(r"<[^>]+>", "", ep_m.group(1))).strip()
-                if ep_m
-                else "?"
-            )
-            lang_m = re.search(r"data-tag[^>]*>(.*?)</span>", card, re.S | re.I)
-            lang_str = (
-                html_lib.unescape(re.sub(r"<[^>]+>", "", lang_m.group(1))).strip()
-                if lang_m
-                else ""
-            )
-
-            hits.append(
-                SearchHit(
-                    site="dramle",
-                    title=title,
-                    url=href,
-                    episodes=ep_str or "?",
-                    extra=f"{lang_str} (Ep11+ lock)" if lang_str else "Ep11+ lock",
-                )
-            )
-            if len(hits) >= limit:
-                break
-        return "dramle", hits, None
+        for batch in prov_results:
+            for h in batch:
+                if h.url not in seen_urls:
+                    seen_urls.add(h.url)
+                    hits.append(h)
+        hits = hits[:limit]
+        warn = "dramakizz: rate-limited on some providers (10/min limit)" if rate_limited else None
+        return "dramakizz", hits, warn
     except Exception as exc:
-        return "dramle", [], f"dramle: {exc}"
+        return "dramakizz", [], f"dramakizz: {exc}"
 
 
 async def _search_dramarchive(
@@ -187,7 +204,6 @@ async def _search_dramafren(
     try:
         text = ""
         async with httpx.AsyncClient(follow_redirects=True, timeout=15.0, headers=headers) as client:
-            # One retry in case the WordPress upstream catalog search hiccups transiently
             for attempt in range(2):
                 resp = await client.get(url)
                 resp.raise_for_status()
@@ -276,7 +292,6 @@ async def search_dramatip_site(
     search_url = f"https://{domain}/search?q={quote_plus(query)}"
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Referer": f"https://{domain}/"}
 
-    # 1. Fast HTTP attempt (works immediately if a mirror doesn't enforce Cloudflare)
     try:
         async with httpx.AsyncClient(follow_redirects=True, timeout=8.0, headers=headers) as client:
             resp = await client.get(search_url)
@@ -287,7 +302,6 @@ async def search_dramatip_site(
     except Exception:
         pass
 
-    # 2. Browser-backed search (reuses .browser_profile when visible_browser=True)
     try:
         async with BrowserSession(headless=not visible_browser) as session:
             page = await session.new_clean_page(allowed_host=domain)
@@ -299,7 +313,6 @@ async def search_dramatip_site(
             await session.strip_overlays(page)
             await session.wait_for_human_if_needed(page, domain)
 
-            # Wait briefly for Suspense-streamed search cards to appear
             try:
                 await page.wait_for_selector('main article a[href^="/series/"]', timeout=8_000)
             except Exception:
@@ -358,7 +371,7 @@ async def search_dramatip_site(
 def _relevance_score(
     hit: SearchHit, query: str, site_priority: list[str] | None = None
 ) -> tuple[int, int, int, float]:
-    """Rank search hits by relevance tier, availability (unlocked > locked/DRM), and site priority."""
+    """Rank search hits by relevance tier, availability (unlocked > DRM), and site priority."""
     q = query.lower().strip()
     t = hit.title.lower().strip()
     q_words = [w for w in re.findall(r"[a-z0-9]+", q) if len(w) > 1]
@@ -377,14 +390,7 @@ def _relevance_score(
     else:
         rank = 4
 
-    extra_l = hit.extra.lower()
-    if "drm" in extra_l:
-        avail_penalty = 2
-    elif "lock" in extra_l or hit.site == "dramle":
-        avail_penalty = 1
-    else:
-        avail_penalty = 0
-
+    avail_penalty = 1 if "drm" in hit.extra.lower() else 0
     priority_list = site_priority or DEFAULT_SITE_PRIORITY
     site_pref = priority_list.index(hit.site) if hit.site in priority_list else len(priority_list)
     return (rank, avail_penalty, site_pref, -ratio)
@@ -411,13 +417,9 @@ async def search_http_sites(
     exclude_sites: set[str] | None = None,
     limit_per_site: int = 10,
 ) -> SearchSummary:
-    """Search fast pure-HTTP sites (Dramle, DramArchive, ChartDrama, DramaFren) concurrently."""
+    """Search fast pure-HTTP sites (DramArchive, ChartDrama, DramaKizz, DramaFren) concurrently."""
     exclude = exclude_sites or set()
     tasks = []
-    if "dramle" not in exclude:
-        tasks.append(
-            _search_dramle(query, _primary_domain(config, "dramle", "dramle.com"), limit_per_site)
-        )
     if "dramarchive" not in exclude:
         tasks.append(
             _search_dramarchive(
@@ -428,6 +430,12 @@ async def search_http_sites(
         tasks.append(
             _search_chartdrama(
                 query, _primary_domain(config, "chartdrama", "chartdrama.com"), limit_per_site
+            )
+        )
+    if "dramakizz" not in exclude:
+        tasks.append(
+            _search_dramakizz(
+                query, _primary_domain(config, "dramakizz", "dramakizz.online"), limit_per_site
             )
         )
     if "dramafren" not in exclude:
@@ -462,10 +470,7 @@ async def search_all_sites(
     include_browser_sites: bool = True,
     visible_browser: bool | None = None,
 ) -> SearchSummary:
-    """Search ALL supported sites (Dramle, DramArchive, ChartDrama, DramaFren, and DramaTip).
-
-    Returns a SearchSummary with sorted hits, warnings, and per-site result counts.
-    """
+    """Search ALL 5 supported sites (DramArchive, DramaTip, ChartDrama, DramaKizz, DramaFren)."""
     exclude = exclude_sites or set()
     vis = (
         visible_browser

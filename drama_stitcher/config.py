@@ -33,10 +33,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
             "domains": ["chartdrama.com", "www.chartdrama.com"],
             "url_patterns": ["/d/", "/p/"],
         },
-        "dramle": {
-            "description": "Dramle 82+ source micro-drama catalog incl. PineDrama (dramle.com)",
-            "domains": ["dramle.com", "www.dramle.com"],
-            "url_patterns": [],
+        "dramakizz": {
+            "description": "DramaKizz pure HTTP multi-provider catalog (dramakizz.online)",
+            "domains": ["dramakizz.online", "www.dramakizz.online"],
+            "url_patterns": ["/drama/"],
         },
     },
     "settings": {
@@ -48,7 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "visible_browser": False,
         "completion_sound": "guitar",
         "use_gpu_encoding": True,
-        "site_priority": ["dramarchive", "dramatip", "chartdrama", "dramafren", "dramle"],
+        "site_priority": ["dramarchive", "dramatip", "chartdrama", "dramakizz", "dramafren"],
     },
 }
 

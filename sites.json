@@ -41,13 +41,15 @@
         "/p/"
       ]
     },
-    "dramle": {
-      "description": "Dramle 82+ source micro-drama catalog incl. PineDrama (dramle.com)",
+    "dramakizz": {
+      "description": "DramaKizz pure HTTP multi-provider catalog (dramakizz.online)",
       "domains": [
-        "dramle.com",
-        "www.dramle.com"
+        "dramakizz.online",
+        "www.dramakizz.online"
       ],
-      "url_patterns": []
+      "url_patterns": [
+        "/drama/"
+      ]
     }
   },
   "settings": {
@@ -63,8 +65,8 @@
       "dramarchive",
       "dramatip",
       "chartdrama",
-      "dramafren",
-      "dramle"
+      "dramakizz",
+      "dramafren"
     ]
   }
 }

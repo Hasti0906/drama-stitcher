@@ -31,6 +31,13 @@ def canonical_series_key(url: str) -> str:
     if m_cd:
         return f"chartdrama:{m_cd.group(1).strip().lower()}"
 
+    # dramakizz: /drama/<slug>?provider=<prov> or /watch/<slug>?provider=<prov>&episode=N
+    if "provider" in qs and qs["provider"]:
+        m_dk = re.search(r"/(?:drama|watch)/([^/?#]+)", parsed.path, re.IGNORECASE)
+        if m_dk:
+            prov = qs["provider"][0].strip().lower()
+            return f"dramakizz:{prov}:{m_dk.group(1).strip().lower()}"
+
     # dramarchive: /watch/<slug>/<ep>
     m_da = re.search(r"/watch/([^/?#]+)", parsed.path, re.IGNORECASE)
     if m_da:
