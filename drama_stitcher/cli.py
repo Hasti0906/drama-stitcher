@@ -307,12 +307,15 @@ async def run_drama_pipeline(
         downloaded_files: dict[int, tuple[Path, str]] = {}
         failed: dict[int, tuple[Episode, str]] = {}
 
-        async def _download_batch(episodes_to_get: list[Episode], max_workers: int, label: str) -> bool:
+        async def _download_batch(
+            episodes_to_get: list[Episode], max_workers: int, label: str
+        ) -> tuple[bool, DRMProtectedError | None]:
             sem = asyncio.Semaphore(max_workers)
             batch_ok = 0
             batch_fail = 0
             consecutive_fails = 0
             aborted_early = False
+            drm_detected: DRMProtectedError | None = None
 
             progress = Progress(
                 SpinnerColumn(),
@@ -327,7 +330,7 @@ async def run_drama_pipeline(
                 return f"{label} [green]OK:{batch_ok}[/green] [red]Fail:{batch_fail}[/red]"
 
             async def _worker(ep: Episode, task_id) -> None:
-                nonlocal batch_ok, batch_fail, consecutive_fails, aborted_early
+                nonlocal batch_ok, batch_fail, consecutive_fails, aborted_early, drm_detected
                 if aborted_early:
                     return
                 dest = ep_dir / f"ep_{ep.index:03d}.mp4"
@@ -382,6 +385,8 @@ async def run_drama_pipeline(
                         failed[ep.index] = (ep, err_msg)
                         batch_fail += 1
                         aborted_early = True
+                        if drm_detected is None:
+                            drm_detected = DRMProtectedError(err_msg, series_title=series.title)
                         proc_log.log(f"Ep {ep.index:03d} | DRM | {err_msg}")
                         progress.console.print(f"[bold red]DRM Detected on Ep {ep.index}:[/bold red] {err_msg}")
                     except Exception as exc:
@@ -415,16 +420,40 @@ async def run_drama_pipeline(
                     await asyncio.gather(*(_worker(ep, task_id) for ep in episodes_to_get))
 
             if aborted_early:
+                skip_reason = (
+                    "Skipped (DRM / encrypted stream detected)"
+                    if drm_detected is not None
+                    else "Skipped after 5 consecutive failures"
+                )
                 for ep in episodes_to_get:
                     if ep.index not in downloaded_files and ep.index not in failed:
-                        failed[ep.index] = (ep, "Skipped after 5 consecutive failures")
-            return aborted_early
+                        failed[ep.index] = (ep, skip_reason)
+            return aborted_early, drm_detected
 
-        stopped_early = await _download_batch(
+        stopped_early, drm_error = await _download_batch(
             selected_episodes,
             max_workers=concurrency,
             label=f"Downloading {len(selected_episodes)} episodes...",
         )
+
+        # If DRM / encrypted stream was detected on ANY episode (e.g. Ep 1 or Ep 9), stop cleanly:
+        # - In single-drama interactive mode: raise DRMProtectedError so CLI immediately offers
+        #   searching our other 4 sites (DramArchive, Dramle, ChartDrama, DramaFren) for a clean copy!
+        # - In batch mode: return a clear failed result and move on to the next drama.
+        if drm_error is not None:
+            proc_log.log(f"ABORT_DRM | {drm_error}")
+            if not batch_mode:
+                raise drm_error
+            console.print(
+                f"[bold red]Skipping stitch:[/bold red] DRM / encrypted stream detected on '{series.title}'."
+            )
+            return PipelineResult(
+                url=url,
+                title=series.title,
+                status="failed",
+                episode_range=ep_range_label,
+                error=f"DRM: {str(drm_error)[:100]}",
+            )
 
         # Automatic sequential retry pass for any failed episodes
         if failed and not stopped_early:
