@@ -42,7 +42,7 @@ I built **Drama Stitcher** as a personal-use local media pipeline to turn fragme
 
 ### Discovery & Resilience
 - **Decoupled Adapter & Mirror Architecture (`sites.json`):** Separates scraping **templates** (`dramle`, `dramarchive`, `chartdrama`, `dramafren`, `dramatip`, `generic`) from mutable **domains**. If a site moves to a new mirror (e.g., `v2.dramafren.org` → `v5.dramafren.su`), URL-structure auto-detection still recognizes it, and domains can be added or swapped directly from the CLI.
-- **Multi-Site Async Title Search & Backup Recovery:** Search a title across **all 5 supported sites** (`dramle.com`, `dramarchive.com`, `chartdrama.com`, `v2.dramafren.org`, and `dramatip.net`) simultaneously (`[3]` in the menu or `--search "title"`), with per-site result counts, upfront `StoreEl (DRM!)` tagging, and automatic backup search suggestions if a source fails or is DRM-protected.
+- **Multi-Site Async Title Search & Backup Recovery:** Search a title across **all 5 supported sites** in priority order (`dramarchive` > `dramatip` > `chartdrama` > `dramafren` > `dramle`, customizable in Settings → 9) simultaneously (`[3]` in the menu or `--search "title"`), with per-site result counts, upfront `StoreEl (DRM!)` / `Ep11+ lock` tagging, and automatic backup search suggestions if a source fails or is DRM/lock-gated.
 - **Ad & Overlay Protection:** Blocks ad/scareware network requests and strips transparent click-jacking overlays during Playwright crawling.
 
 ### High-Speed Video & Audio Pipeline
@@ -78,7 +78,7 @@ I built **Drama Stitcher** as a personal-use local media pipeline to turn fragme
 
 | Template | Example URL | Delivery Mechanism |
 | :--- | :--- | :--- |
-| `dramle` | `https://dramle.com/series/<slug>` | 82+ sources incl. PineDrama & DramaWave — Direct MP4 & 1080p HLS |
+| `dramle` | `https://dramle.com/series/<slug>` | Fallback 82+ source catalog *(auto-detects Ep 11+ Telegram locks upfront)* |
 | `dramarchive` | `https://dramarchive.com/series/<slug>` | Pure HTTP/JSON API *(zero browser)* — MP4 & HLS |
 | `chartdrama` | `https://chartdrama.com/d/<id>/<slug>` | Pure HTTP/JSON API *(zero browser)* — HLS `.m3u8` |
 | `dramafren` | `https://v2.dramafren.org/?msdb_book=...&msdb_lang=en` | Direct MP4 (`1080p` / `720p` / `540p`) |

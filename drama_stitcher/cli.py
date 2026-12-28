@@ -45,7 +45,16 @@ from .history import canonical_series_key, find_in_history, load_history, record
 from .logger import ProcessLogger, sha256_file
 from .notify import play_batch_done, play_drama_done, play_error_tone, resolve_sound_style
 from .power import HibernateWatcher, run_hibernate_countdown
-from .search import SearchHit, SearchSummary, search_all_sites, search_dramatip_site, search_http_sites
+from .search import (
+    SearchHit,
+    SearchSummary,
+    _relevance_score,
+    get_site_priority,
+    order_site_counts,
+    search_all_sites,
+    search_dramatip_site,
+    search_http_sites,
+)
 from .stitcher import StitchReport, stitch_episodes
 
 console = Console()
@@ -1191,11 +1200,17 @@ def settings_menu(config: dict[str, Any]) -> None:
             "GPU hardware encoding (faster mixed-res stitching)",
             "Yes (auto)" if s.get("use_gpu_encoding", True) else "No (CPU only)",
         )
+        cur_prio = get_site_priority(config)
+        table.add_row(
+            "9",
+            "Search site priority order",
+            " > ".join(cur_prio),
+        )
         console.print()
         console.print(table)
         choice = Prompt.ask(
             "Choose setting to edit (or 'b' to go back)",
-            choices=["1", "2", "3", "4", "5", "6", "7", "8", "b"],
+            choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "b"],
             default="b",
         )
         if choice == "b":
@@ -1224,6 +1239,21 @@ def settings_menu(config: dict[str, Any]) -> None:
                 play_drama_done(picked)
         elif choice == "8":
             s["use_gpu_encoding"] = not bool(s.get("use_gpu_encoding", True))
+        elif choice == "9":
+            cur_prio = get_site_priority(config)
+            console.print(
+                f"\n[dim]Current priority:[/dim] [cyan]{', '.join(cur_prio)}[/cyan]\n"
+                "[dim]Enter site names in your preferred order (comma-separated).[/dim]"
+            )
+            raw_prio = Prompt.ask("Site priority", default=", ".join(cur_prio)).strip()
+            valid_sites = {"dramarchive", "dramatip", "chartdrama", "dramafren", "dramle"}
+            picked_prio = [p.strip().lower() for p in raw_prio.split(",") if p.strip().lower() in valid_sites]
+            # Deduplicate while preserving order and append any omitted sites at the end
+            final_prio: list[str] = []
+            for p in picked_prio + cur_prio:
+                if p not in final_prio:
+                    final_prio.append(p)
+            s["site_priority"] = final_prio
         save_config(config)
         console.print("[green]Settings saved.[/green]")
 
@@ -1280,7 +1310,13 @@ def _render_search_results(query: str, summary: SearchSummary) -> None:
     table.add_column("Info", style="dim")
 
     for i, h in enumerate(summary.hits, start=1):
-        info_txt = f"[bold red]{h.extra}[/bold red]" if "drm" in h.extra.lower() else h.extra[:22]
+        extra_l = h.extra.lower()
+        if "drm" in extra_l:
+            info_txt = f"[bold red]{h.extra}[/bold red]"
+        elif "lock" in extra_l:
+            info_txt = f"[yellow]{h.extra[:24]}[/yellow]"
+        else:
+            info_txt = h.extra[:24]
         table.add_row(str(i), h.site, h.title[:52], h.episodes, info_txt)
     console.print()
     console.print(table)
@@ -1301,7 +1337,7 @@ async def _run_full_search_ui(
     )
 
     with console.status(
-        f"[bold cyan]Searching Dramle, DramArchive, ChartDrama & DramaFren for '{query}'...[/bold cyan]"
+        f"[bold cyan]Searching DramArchive, ChartDrama, DramaFren & Dramle for '{query}'...[/bold cyan]"
     ):
         summary = await search_http_sites(query, config, exclude_sites=exclude)
 
@@ -1318,9 +1354,9 @@ async def _run_full_search_ui(
         if dt_warn:
             summary.warnings.append(dt_warn)
 
-        from .search import _relevance_score
-        summary.hits.sort(key=lambda h: _relevance_score(h, query))
-
+    prio = get_site_priority(config)
+    summary.site_counts = order_site_counts(summary.site_counts, config)
+    summary.hits.sort(key=lambda h: _relevance_score(h, query, prio))
     return summary
 
 
@@ -1381,7 +1417,7 @@ def interactive_loop() -> None:
     console.print(
         Panel.fit(
             f"[bold cyan]Drama Stitcher[/bold cyan] [dim]v{__version__}[/dim]\n"
-            "[white]Paste URLs or search across Dramle, DramArchive, ChartDrama, DramaFren & DramaTip[/white]",
+            "[white]Paste URLs or search across DramArchive, DramaTip, ChartDrama, DramaFren & Dramle[/white]",
             border_style="cyan",
         )
     )

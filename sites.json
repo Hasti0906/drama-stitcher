@@ -58,6 +58,13 @@
     "max_concurrent_downloads": 3,
     "visible_browser": true,
     "completion_sound": "piano",
-    "use_gpu_encoding": true
+    "use_gpu_encoding": true,
+    "site_priority": [
+      "dramarchive",
+      "dramatip",
+      "chartdrama",
+      "dramafren",
+      "dramle"
+    ]
   }
 }

@@ -151,12 +151,46 @@ class DramleAdapter(SiteAdapter):
                 series_title=title,
             )
 
+        # Upfront Telegram/VIP lock detection: Dramle frequently locks Ep 11+ behind t.me/DramleBot
+        # (`data-noads="lock"` / `_wlock`), leaving only Ep 1-10 playable on the web.
+        ep_tags = re.findall(r'<a[^>]*data-episode="true"[^>]*>', html_text, re.I)
+        locked_nums: list[int] = []
+        unlocked_nums: list[int] = []
+        for tag in ep_tags:
+            num_m = re.search(r'aria-label="Episode\s+(\d+)"', tag, re.I)
+            if not num_m:
+                num_m = re.search(r'/episode-(\d+)"', tag, re.I)
+            if not num_m:
+                num_m = re.search(r's\d+e(\d+)_wlock', tag, re.I)
+            if not num_m:
+                continue
+            ep_num = int(num_m.group(1))
+            if 'data-noads="lock"' in tag.lower() or "_wlock" in tag.lower() or "t.me/dramlebot" in tag.lower():
+                locked_nums.append(ep_num)
+            else:
+                unlocked_nums.append(ep_num)
+
+        if locked_nums:
+            locked_sorted = sorted(set(locked_nums))
+            total_found = len(set(locked_nums) | set(unlocked_nums))
+            lock_range = (
+                f"Ep {locked_sorted[0]}-{locked_sorted[-1]}"
+                if len(locked_sorted) > 1
+                else f"Ep {locked_sorted[0]}"
+            )
+            raise DRMProtectedError(
+                f"'{title}' on {host} has {len(locked_sorted)} of {total_found} episodes locked "
+                f"({lock_range} require Telegram Premium). Try DramArchive, DramaTip, ChartDrama, or DramaFren!",
+                series_title=title,
+            )
+
         m_sid = re.search(r"premium-play_s(\d+)e\d+", html_text)
         if m_sid:
             self._series_id = m_sid.group(1)
 
         ep_nums = sorted(
-            {
+            set(unlocked_nums)
+            | {
                 int(n)
                 for n in re.findall(
                     rf'/series/{re.escape(slug)}/episode-(\d+)',

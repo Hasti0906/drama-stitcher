@@ -14,6 +14,27 @@ import httpx
 from .browser import DEFAULT_USER_AGENT, BrowserSession
 
 
+DEFAULT_SITE_PRIORITY: list[str] = [
+    "dramarchive",
+    "dramatip",
+    "chartdrama",
+    "dramafren",
+    "dramle",
+]
+
+
+def get_site_priority(config: dict[str, Any] | None = None) -> list[str]:
+    """Return ordered list of site template names by user preference."""
+    raw = (config or {}).get("settings", {}).get("site_priority")
+    if isinstance(raw, list) and raw:
+        cleaned = [str(s).strip().lower() for s in raw if str(s).strip()]
+        for site in DEFAULT_SITE_PRIORITY:
+            if site not in cleaned:
+                cleaned.append(site)
+        return cleaned
+    return list(DEFAULT_SITE_PRIORITY)
+
+
 @dataclass
 class SearchHit:
     site: str  # template name: "dramle", "dramarchive", "chartdrama", "dramafren", "dramatip"
@@ -79,7 +100,7 @@ async def _search_dramle(
                     title=title,
                     url=href,
                     episodes=ep_str or "?",
-                    extra=lang_str,
+                    extra=f"{lang_str} (Ep11+ lock)" if lang_str else "Ep11+ lock",
                 )
             )
             if len(hits) >= limit:
@@ -334,7 +355,10 @@ async def search_dramatip_site(
         return [], f"dramatip: {exc}"
 
 
-def _relevance_score(hit: SearchHit, query: str) -> tuple[int, int, float, int]:
+def _relevance_score(
+    hit: SearchHit, query: str, site_priority: list[str] | None = None
+) -> tuple[int, int, int, float]:
+    """Rank search hits by relevance tier, availability (unlocked > locked/DRM), and site priority."""
     q = query.lower().strip()
     t = hit.title.lower().strip()
     q_words = [w for w in re.findall(r"[a-z0-9]+", q) if len(w) > 1]
@@ -353,15 +377,32 @@ def _relevance_score(hit: SearchHit, query: str) -> tuple[int, int, float, int]:
     else:
         rank = 4
 
-    is_drm = 1 if "drm" in hit.extra.lower() else 0
-    site_pref = {
-        "dramle": 0,
-        "dramarchive": 1,
-        "dramafren": 2,
-        "chartdrama": 3,
-        "dramatip": 4,
-    }.get(hit.site, 5)
-    return (rank, is_drm, -ratio, site_pref)
+    extra_l = hit.extra.lower()
+    if "drm" in extra_l:
+        avail_penalty = 2
+    elif "lock" in extra_l or hit.site == "dramle":
+        avail_penalty = 1
+    else:
+        avail_penalty = 0
+
+    priority_list = site_priority or DEFAULT_SITE_PRIORITY
+    site_pref = priority_list.index(hit.site) if hit.site in priority_list else len(priority_list)
+    return (rank, avail_penalty, site_pref, -ratio)
+
+
+def order_site_counts(
+    site_counts: dict[str, int], config: dict[str, Any] | None = None
+) -> dict[str, int]:
+    """Return site_counts ordered according to site_priority."""
+    prio = get_site_priority(config)
+    ordered: dict[str, int] = {}
+    for s in prio:
+        if s in site_counts:
+            ordered[s] = site_counts[s]
+    for s, cnt in site_counts.items():
+        if s not in ordered:
+            ordered[s] = cnt
+    return ordered
 
 
 async def search_http_sites(
@@ -407,7 +448,9 @@ async def search_http_sites(
         if warn:
             summary.warnings.append(warn)
 
-    summary.hits.sort(key=lambda h: _relevance_score(h, query))
+    prio = get_site_priority(config)
+    summary.site_counts = order_site_counts(summary.site_counts, config)
+    summary.hits.sort(key=lambda h: _relevance_score(h, query, prio))
     return summary
 
 
@@ -443,5 +486,7 @@ async def search_all_sites(
         if dt_warn:
             summary.warnings.append(dt_warn)
 
-    summary.hits.sort(key=lambda h: _relevance_score(h, query))
+    prio = get_site_priority(config)
+    summary.site_counts = order_site_counts(summary.site_counts, config)
+    summary.hits.sort(key=lambda h: _relevance_score(h, query, prio))
     return summary
