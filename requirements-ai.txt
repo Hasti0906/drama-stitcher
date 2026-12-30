@@ -1,0 +1,9 @@
+# Optional AI Subtitle Pipeline dependencies (Local GPU STT + Gemini Free Tier Translation)
+# Install PyTorch CUDA first (for NVIDIA GPUs):
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu126
+google-genai>=3.8.0
+python-dotenv>=1.0.0
+funasr>=1.1.0
+modelscope>=1.18.0
+faster-whisper>=1.1.0
+soundfile>=0.12.1

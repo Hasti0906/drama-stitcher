@@ -50,6 +50,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "use_gpu_encoding": True,
         "soft_subtitles": True,
         "site_priority": ["dramarchive", "dramatip", "chartdrama", "dramakizz", "dramafren"],
+        "asr_engine": "paraformer-zh",
+        "asr_source_lang": "zh",
+        "ai_target_lang": "en",
+        "gemini_model": "gemini-helium",
+        "gemini_daily_rpd_budget": 250,
+        "gemini_min_interval_sec": 4.5,
     },
 }
 

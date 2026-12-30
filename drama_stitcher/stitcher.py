@@ -119,6 +119,7 @@ class StitchReport:
     subtitles_embedded: bool = False
     subtitles_episodes: int = 0
     subtitle_sidecar: Optional[Path] = None
+    subtitle_sidecars: tuple[Path, ...] = ()
 
 
 def probe_clip(path: Path, title: str) -> ClipInfo:
@@ -286,6 +287,7 @@ def stitch_episodes(
     progress_cb: Optional[ProgressCallback] = None,
     subtitle_files: Optional[Sequence[Optional[Path]]] = None,
     subtitle_lang: str = "en",
+    premerged_subtitles: Optional[Sequence[tuple[Path, str, int]]] = None,
 ) -> StitchReport:
     """Stitch ordered (path, label) clips into `output_file`.
 
@@ -329,17 +331,28 @@ def stitch_episodes(
     if add_chapters:
         _write_chapters_file(ordered_clips, chapters_file, series_title)
 
-    # Merge per-episode soft subtitles (synced to exact ffprobe clip durations — zero hard-burning!)
-    merged_srt: Optional[Path] = None
+    # Collect soft subtitle tracks (zero hard-burning!):
+    # Either pre-merged tracks (e.g. AI-generated translated + original SRTs) OR per-episode site subs.
+    sub_tracks: list[tuple[Path, str, str, str]] = []  # (srt_path, short_lang, iso_lang, lang_title)
     subs_ep_count = 0
-    if subtitle_files and any(p is not None and p.exists() for p in subtitle_files):
+    if premerged_subtitles:
+        for p_srt, lang_code, ep_cnt in premerged_subtitles:
+            if p_srt and p_srt.exists() and p_srt.stat().st_size > 10:
+                iso_l, title_l = normalize_lang_iso639_2(lang_code)
+                short_l = (lang_code or "en").strip().lower().split("-")[0].split("_")[0] or "en"
+                sub_tracks.append((p_srt, short_l, iso_l, title_l))
+                subs_ep_count = max(subs_ep_count, int(ep_cnt or 0))
+    elif subtitle_files and any(p is not None and p.exists() for p in subtitle_files):
         merged_srt, subs_ep_count = merge_episode_subtitles(
             [c.duration for c in ordered_clips],
             subtitle_files,
             merged_srt_tmp,
         )
+        if merged_srt is not None:
+            iso_l, title_l = normalize_lang_iso639_2(subtitle_lang)
+            short_l = (subtitle_lang or "en").strip().lower().split("-")[0].split("_")[0] or "en"
+            sub_tracks.append((merged_srt, short_l, iso_l, title_l))
 
-    iso_lang, lang_title = normalize_lang_iso639_2(subtitle_lang)
     stream_copy = _can_stream_copy(ordered_clips)
 
     try:
@@ -352,36 +365,36 @@ def stitch_episodes(
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
             next_in = 1
             chap_idx: Optional[int] = None
-            sub_idx: Optional[int] = None
+            sub_input_indices: list[tuple[int, str, str]] = []
             if add_chapters:
                 cmd.extend(["-i", str(chapters_file)])
                 chap_idx = next_in
                 next_in += 1
-            if merged_srt is not None:
-                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(merged_srt)])
-                sub_idx = next_in
+            for srt_p, _short_l, iso_l, title_l in sub_tracks:
+                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(srt_p)])
+                sub_input_indices.append((next_in, iso_l, title_l))
                 next_in += 1
 
             cmd.extend(["-map", "0:v", "-map", "0:a?"])
-            if sub_idx is not None:
-                cmd.extend(["-map", f"{sub_idx}:0"])
+            for s_in_idx, _, _ in sub_input_indices:
+                cmd.extend(["-map", f"{s_in_idx}:0"])
             if chap_idx is not None:
                 cmd.extend(["-map_metadata", str(chap_idx)])
 
             cmd.extend(["-c:v", "copy", "-c:a", "copy"])
-            if sub_idx is not None:
-                cmd.extend(
-                    [
-                        "-c:s",
-                        "mov_text",
-                        f"-metadata:s:s:0",
-                        f"language={iso_lang}",
-                        f"-metadata:s:s:0",
-                        f"title={lang_title}",
-                        "-disposition:s:0",
-                        "default",
-                    ]
-                )
+            if sub_input_indices:
+                cmd.extend(["-c:s", "mov_text"])
+                for s_out_idx, (_in_i, iso_l, title_l) in enumerate(sub_input_indices):
+                    cmd.extend(
+                        [
+                            f"-metadata:s:s:{s_out_idx}",
+                            f"language={iso_l}",
+                            f"-metadata:s:s:{s_out_idx}",
+                            f"title={title_l}",
+                            f"-disposition:s:{s_out_idx}",
+                            "default" if s_out_idx == 0 else "0",
+                        ]
+                    )
             cmd.extend(["-movflags", "+faststart", str(tmp_out)])
             mode = "lossless (stream copy)"
         else:
@@ -430,36 +443,36 @@ def stitch_episodes(
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
             next_in = 1
             chap_idx = None
-            sub_idx = None
+            sub_input_indices = []
             if add_chapters:
                 cmd.extend(["-i", str(chapters_file)])
                 chap_idx = next_in
                 next_in += 1
-            if merged_srt is not None:
-                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(merged_srt)])
-                sub_idx = next_in
+            for srt_p, _short_l, iso_l, title_l in sub_tracks:
+                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(srt_p)])
+                sub_input_indices.append((next_in, iso_l, title_l))
                 next_in += 1
 
             cmd.extend(["-map", "0:v", "-map", "0:a?"])
-            if sub_idx is not None:
-                cmd.extend(["-map", f"{sub_idx}:0"])
+            for s_in_idx, _, _ in sub_input_indices:
+                cmd.extend(["-map", f"{s_in_idx}:0"])
             if chap_idx is not None:
                 cmd.extend(["-map_metadata", str(chap_idx)])
 
             cmd.extend(["-c:v", "copy", "-c:a", "copy", "-bsf:a", "aac_adtstoasc"])
-            if sub_idx is not None:
-                cmd.extend(
-                    [
-                        "-c:s",
-                        "mov_text",
-                        f"-metadata:s:s:0",
-                        f"language={iso_lang}",
-                        f"-metadata:s:s:0",
-                        f"title={lang_title}",
-                        "-disposition:s:0",
-                        "default",
-                    ]
-                )
+            if sub_input_indices:
+                cmd.extend(["-c:s", "mov_text"])
+                for s_out_idx, (_in_i, iso_l, title_l) in enumerate(sub_input_indices):
+                    cmd.extend(
+                        [
+                            f"-metadata:s:s:{s_out_idx}",
+                            f"language={iso_l}",
+                            f"-metadata:s:s:{s_out_idx}",
+                            f"title={title_l}",
+                            f"-disposition:s:{s_out_idx}",
+                            "default" if s_out_idx == 0 else "0",
+                        ]
+                    )
             cmd.extend(["-movflags", "+faststart", str(tmp_out)])
             mode = f"re-encoded via {enc_label} ({target_w}x{target_h})"
 
@@ -480,10 +493,21 @@ def stitch_episodes(
         final_path = work_dir / final_name
         tmp_out.replace(final_path)
 
-        sidecar_path: Optional[Path] = None
-        if merged_srt is not None and merged_srt.exists():
-            sidecar_path = final_path.with_suffix(".srt")
-            shutil.copy2(merged_srt, sidecar_path)
+        sidecar_paths: list[Path] = []
+        if len(sub_tracks) == 1 and not premerged_subtitles:
+            srt_p = sub_tracks[0][0]
+            if srt_p.exists():
+                sc = final_path.with_suffix(".srt")
+                shutil.copy2(srt_p, sc)
+                sidecar_paths.append(sc)
+        elif sub_tracks:
+            for srt_p, short_l, _iso_l, _title_l in sub_tracks:
+                if srt_p.exists():
+                    sc = final_path.with_name(f"{final_path.stem}.{short_l}.srt")
+                    shutil.copy2(srt_p, sc)
+                    sidecar_paths.append(sc)
+
+        sidecar_path: Optional[Path] = sidecar_paths[0] if sidecar_paths else None
 
         codec_str = "/".join(p for p in (final_info.video_codec, final_info.audio_codec) if p) or "unknown"
         bitrate_kbps = int(round(final_info.bit_rate / 1000)) if final_info.bit_rate else 0
@@ -498,9 +522,10 @@ def stitch_episodes(
             final_dimensions=final_info.dimensions,
             final_codec=codec_str,
             final_bitrate_kbps=bitrate_kbps,
-            subtitles_embedded=merged_srt is not None,
+            subtitles_embedded=bool(sub_tracks),
             subtitles_episodes=subs_ep_count,
             subtitle_sidecar=sidecar_path,
+            subtitle_sidecars=tuple(sidecar_paths),
         )
     finally:
         concat_list.unlink(missing_ok=True)

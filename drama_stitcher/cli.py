@@ -55,8 +55,16 @@ from .search import (
     search_dramatip_site,
     search_http_sites,
 )
-from .stitcher import StitchReport, stitch_episodes
-from .subtitles import download_subtitle_file, save_subtitle_text
+from .stitcher import StitchReport, probe_clip, stitch_episodes
+from .subtitles import download_subtitle_file, merge_episode_subtitles, save_subtitle_text
+from .translator import (
+    DEFAULT_GEMINI_MODEL,
+    load_gemini_api_key,
+    save_gemini_api_key,
+    test_gemini_connection,
+    translate_srt_file,
+)
+from .usage_log import get_usage_summary
 
 console = Console()
 DEFAULT_QUEUE_FILE = PROJECT_ROOT / "queue.txt"
@@ -192,6 +200,253 @@ def _dedupe_urls(urls: list[str]) -> list[str]:
     return unique
 
 
+def _mask_api_key(key: str) -> str:
+    k = (key or "").strip()
+    if not k:
+        return "Not configured"
+    if len(k) <= 12:
+        return "*" * len(k)
+    return f"{k[:7]}...{k[-5:]}"
+
+
+def _render_api_usage_summary(config: dict[str, Any], *, show_recent: bool = False) -> None:
+    s = config.get("settings", {})
+    model = str(s.get("gemini_model") or DEFAULT_GEMINI_MODEL)
+    budget = int(s.get("gemini_daily_rpd_budget") or 250)
+    summary = get_usage_summary(model=model, daily_limit_override=budget)
+
+    t_all = summary["today"]
+    t_mod = summary["today_model"]
+    w_all = summary["last_7_days"]
+    a_all = summary["all_time"]
+
+    table = Table(
+        title=f"Gemini API Usage & Free-Tier Quota ({model} | Quota Day PT: {summary['quota_day_pt']})",
+        border_style="cyan",
+    )
+    table.add_column("Window", style="bold white")
+    table.add_column("Requests", style="cyan", justify="right")
+    table.add_column("429 / Err", style="yellow", justify="right")
+    table.add_column("Input Tok", style="green", justify="right")
+    table.add_column("Output Tok", style="green", justify="right")
+    table.add_column("Thought Tok", style="dim", justify="right")
+    table.add_column("Total Tok", style="bold magenta", justify="right")
+
+    table.add_row(
+        f"Today ({model})",
+        f"{t_mod['requests_ok']}/{t_mod['requests_total']}",
+        f"{t_mod['rate_limited']}/{t_mod['errors']}",
+        f"{t_mod['input_tokens']:,}",
+        f"{t_mod['output_tokens']:,}",
+        f"{t_mod['thought_tokens']:,}",
+        f"{t_mod['total_tokens']:,}",
+    )
+    table.add_row(
+        "Today (All Models)",
+        f"{t_all['requests_ok']}/{t_all['requests_total']}",
+        f"{t_all['rate_limited']}/{t_all['errors']}",
+        f"{t_all['input_tokens']:,}",
+        f"{t_all['output_tokens']:,}",
+        f"{t_all['thought_tokens']:,}",
+        f"{t_all['total_tokens']:,}",
+    )
+    table.add_row(
+        "Last 7 Days",
+        f"{w_all['requests_ok']}/{w_all['requests_total']}",
+        f"{w_all['rate_limited']}/{w_all['errors']}",
+        f"{w_all['input_tokens']:,}",
+        f"{w_all['output_tokens']:,}",
+        f"{w_all['thought_tokens']:,}",
+        f"{w_all['total_tokens']:,}",
+    )
+    table.add_row(
+        "All Time",
+        f"{a_all['requests_ok']}/{a_all['requests_total']}",
+        f"{a_all['rate_limited']}/{a_all['errors']}",
+        f"{a_all['input_tokens']:,}",
+        f"{a_all['output_tokens']:,}",
+        f"{a_all['thought_tokens']:,}",
+        f"{a_all['total_tokens']:,}",
+    )
+
+    console.print()
+    console.print(table)
+    console.print(
+        f"  [bold]Estimated remaining today ({model}):[/bold] "
+        f"[bold green]~{summary['estimated_remaining_today']}[/bold green] / {summary['estimated_daily_rpd']} reqs "
+        f"[dim](daily reset ~midnight PT; exact live limits: https://aistudio.google.com/rate-limit)[/dim]\n"
+        f"  [dim]Usage log: {summary['usage_log_path']}[/dim]"
+    )
+
+    if show_recent and summary["recent_events"]:
+        rec = Table(title="Recent 10 API Calls", border_style="dim")
+        rec.add_column("Time", style="dim")
+        rec.add_column("Model", style="cyan")
+        rec.add_column("Operation", style="white")
+        rec.add_column("Series", style="magenta")
+        rec.add_column("Tokens", justify="right", style="green")
+        rec.add_column("Status", style="bold")
+        for ev in reversed(summary["recent_events"]):
+            st = str(ev.get("status") or "")
+            st_fmt = f"[green]{st}[/green]" if st == "ok" else f"[red]{st}[/red]"
+            rec.add_row(
+                str(ev.get("local_time") or "")[-8:],
+                str(ev.get("model") or ""),
+                str(ev.get("operation") or ""),
+                str(ev.get("series_title") or "-")[:28],
+                f"{int(ev.get('total_tokens') or 0):,}",
+                st_fmt,
+            )
+        console.print(rec)
+
+
+def _run_ai_subtitles_stage(
+    episode_items: list[tuple[int, Path, str]],
+    ep_dir: Path,
+    series_dir: Path,
+    series_title: str,
+    ai_cfg: dict[str, Any],
+    config: dict[str, Any],
+    proc_log: ProcessLogger,
+) -> list[tuple[Path, str, int]]:
+    """Run Stage 1 (Local GPU Episode-by-Episode STT) + Stage 2 (Gemini API Translation).
+
+    Returns ordered list of `(srt_path, lang_code, eps_with_subs)` for soft-sub muxing:
+    translated track(s) first (default), followed by the original source-language track.
+    """
+    from .asr import transcribe_episodes
+
+    settings = config["settings"]
+    src_lang = str(ai_cfg.get("source_lang") or settings.get("asr_source_lang") or "zh").strip().lower()
+    engine = str(ai_cfg.get("asr_engine") or settings.get("asr_engine") or "paraformer-zh").strip().lower()
+    target_mode = str(ai_cfg.get("target_lang") or settings.get("ai_target_lang") or "en").strip().lower()
+    gemini_model = str(ai_cfg.get("gemini_model") or settings.get("gemini_model") or DEFAULT_GEMINI_MODEL)
+    min_interval = float(settings.get("gemini_min_interval_sec") or 4.5)
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]Stage 1: Local GPU Speech-to-Text (Episode-by-Episode)[/bold cyan]\n"
+            f"Episodes: [green]{len(episode_items)}[/green]   "
+            f"Engine: [magenta]{engine}[/magenta]   "
+            f"Source Audio: [cyan]{src_lang}[/cyan]\n"
+            f"[dim]Per-episode .srt checkpoints saved in: {ep_dir}[/dim]",
+            border_style="cyan",
+        )
+    )
+
+    asr_progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    )
+    with asr_progress:
+        asr_task = asr_progress.add_task(f"Loading {engine} on GPU...", total=len(episode_items))
+
+        def _on_asr(done: int, total: int, msg: str) -> None:
+            asr_progress.update(asr_task, description=msg, completed=done, total=max(1, total))
+
+        asr_report = transcribe_episodes(
+            episode_items,
+            ep_dir,
+            source_lang=src_lang,
+            engine=engine,
+            proc_log=proc_log,
+            progress_cb=_on_asr,
+        )
+
+    console.print(
+        f"[green]Local STT complete:[/green] {asr_report.total_cues:,} lines across "
+        f"{asr_report.total_episodes} episodes ({asr_report.resumed_episodes} resumed) "
+        f"in [cyan]{asr_report.total_elapsed_sec:.1f}s[/cyan] on [magenta]{asr_report.device}[/magenta]."
+    )
+
+    # Probe exact episode durations so merged source SRT aligns identically with MP4 chapters
+    durations: list[float] = []
+    for _idx, ep_path, ep_label in episode_items:
+        durations.append(probe_clip(ep_path, ep_label).duration)
+
+    merged_src_srt = series_dir / f"_ai_source.{src_lang}.srt"
+    merged_path, eps_with_subs = merge_episode_subtitles(durations, asr_report.episode_srts, merged_src_srt)
+    if merged_path is None:
+        raise RuntimeError(
+            "Local STT produced 0 subtitle cues across all episodes. Check audio track and process.log."
+        )
+
+    proc_log.log(
+        f"ASR_MERGED | file={merged_path.name} | eps_with_subs={eps_with_subs}/{len(episode_items)} | "
+        f"cues={asr_report.total_cues}"
+    )
+
+    # Determine target translation language(s)
+    target_langs: list[str] = []
+    if target_mode in ("none", "off", "stt", "skip", ""):
+        target_langs = []
+    elif target_mode == "en+fa":
+        target_langs = ["en", "fa"]
+    elif target_mode == "fa+en":
+        target_langs = ["fa", "en"]
+    else:
+        target_langs = [target_mode]
+
+    tracks: list[tuple[Path, str, int]] = []
+
+    for tgt_lang in target_langs:
+        if tgt_lang == src_lang:
+            continue
+        console.print(
+            Panel.fit(
+                f"[bold magenta]Stage 2: Gemini API Translation ({src_lang} -> {tgt_lang})[/bold magenta]\n"
+                f"Model: [cyan]{gemini_model}[/cyan]   "
+                f"Lines: [green]{asr_report.total_cues:,}[/green]   "
+                f"[dim](No model fallback; retries + per-batch checkpoint resume enabled)[/dim]",
+                border_style="magenta",
+            )
+        )
+        dest_tgt_srt = series_dir / f"_ai_translated.{tgt_lang}.srt"
+        tr_progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[bold magenta]{task.description}[/bold magenta]"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+        )
+        with tr_progress:
+            tr_task = tr_progress.add_task(f"Preparing Gemini translation ({tgt_lang})...", total=1)
+
+            def _on_tr(done: int, total: int, msg: str) -> None:
+                tr_progress.update(tr_task, description=msg, completed=done, total=max(1, total))
+
+            tr_report = translate_srt_file(
+                merged_path,
+                dest_tgt_srt,
+                series_title=series_title,
+                source_lang=src_lang,
+                target_lang=tgt_lang,
+                model=gemini_model,
+                min_interval_sec=min_interval,
+                checkpoint_path=series_dir / f"_translate_{tgt_lang}_checkpoint.json",
+                proc_log=proc_log,
+                progress_cb=_on_tr,
+            )
+
+        console.print(
+            f"[green]Translation ({tgt_lang}) complete:[/green] {tr_report.total_cues:,} lines | "
+            f"{tr_report.api_calls} API calls ({tr_report.resumed_batches}/{tr_report.total_batches} batches resumed) | "
+            f"[cyan]{tr_report.total_tokens:,} tokens[/cyan] in {tr_report.elapsed_sec:.1f}s."
+        )
+        tracks.append((dest_tgt_srt, tgt_lang, eps_with_subs))
+
+    # Always keep the original source-language track too (user keeps BOTH files!)
+    tracks.append((merged_path, src_lang, eps_with_subs))
+    if target_langs:
+        _render_api_usage_summary(config, show_recent=False)
+    return tracks
+
+
 async def run_drama_pipeline(
     url: str,
     config: dict[str, Any],
@@ -204,7 +459,10 @@ async def run_drama_pipeline(
     batch_mode: bool = False,
     play_sound: bool = True,
     hibernate_after: bool = False,
+    ai_subtitles: dict[str, Any] | None = None,
 ) -> PipelineResult:
+    if ai_subtitles and batch_mode:
+        raise ValueError("AI subtitle generation is single-drama only and cannot run in batch mode.")
     settings = config["settings"]
     preferred_quality = quality_override or settings.get("preferred_quality", "1080")
     delete_after = (
@@ -723,6 +981,11 @@ async def run_drama_pipeline(
                 break
 
     ordered_files = [downloaded_files[ep.index] for ep in selected_episodes if ep.index in downloaded_files]
+    ordered_ep_items = [
+        (ep.index, downloaded_files[ep.index][0], downloaded_files[ep.index][1])
+        for ep in selected_episodes
+        if ep.index in downloaded_files
+    ]
     ordered_subs: list[Path | None] = [
         downloaded_subs.get(ep.index) for ep in selected_episodes if ep.index in downloaded_files
     ]
@@ -737,6 +1000,46 @@ async def run_drama_pipeline(
             episode_range=ep_range_label,
             error="0 episodes downloaded",
         )
+
+    premerged_ai_tracks: list[tuple[Path, str, int]] | None = None
+    if ai_subtitles:
+        if single_hib:
+            single_hib.pause()
+        try:
+            premerged_ai_tracks = _run_ai_subtitles_stage(
+                ordered_ep_items,
+                ep_dir,
+                series_dir,
+                series.title,
+                ai_subtitles,
+                config,
+                proc_log,
+            )
+        except Exception as ai_exc:
+            proc_log.log(f"AI_SUBTITLES_PAUSED | {ai_exc}")
+            console.print(
+                Panel.fit(
+                    f"[bold red]AI Subtitle Generation Paused / Failed[/bold red]\n"
+                    f"Reason: [yellow]{ai_exc}[/yellow]\n\n"
+                    f"[green]All downloaded episodes, per-episode .srt files, and translation checkpoints were SAVED:[/green]\n"
+                    f"  Episodes: [cyan]{ep_dir}[/cyan]\n"
+                    f"  Logs: [cyan]{proc_log.series_log_path}[/cyan]\n"
+                    f"Re-run Option [bold][3][/bold] later to resume right where it stopped!",
+                    border_style="red",
+                )
+            )
+            _render_api_usage_summary(config, show_recent=False)
+            play_error_tone(sound_style)
+            return PipelineResult(
+                url=url,
+                title=series.title,
+                status="incomplete",
+                episode_range=ep_range_label,
+                error=f"AI subtitles paused: {str(ai_exc)[:120]}",
+            )
+        finally:
+            if single_hib:
+                single_hib.resume()
 
     is_incomplete = bool(failed) and allow_partial
     # Always include episode range and verified final output quality ({quality} resolved after probing output)
@@ -783,8 +1086,9 @@ async def run_drama_pipeline(
                 add_chapters=add_chapters,
                 use_gpu=use_gpu,
                 progress_cb=_on_stitch_progress,
-                subtitle_files=ordered_subs if soft_subtitles else None,
+                subtitle_files=None if premerged_ai_tracks else (ordered_subs if soft_subtitles else None),
                 subtitle_lang=subtitle_lang_detected,
+                premerged_subtitles=premerged_ai_tracks,
             )
     except Exception as stitch_exc:
         proc_log.log(f"STITCH_FAIL | {stitch_exc}")
@@ -809,11 +1113,13 @@ async def run_drama_pipeline(
         if is_incomplete
         else f"[bold green]Done! All {len(ordered_files)}/{len(selected_episodes)} episodes stitched.[/bold green]"
     )
-    sub_summary = (
-        f"Soft-embedded (mov_text) + .srt ({report.subtitles_episodes}/{len(ordered_files)} eps)"
-        if report.subtitles_embedded
-        else "None (burned-in or unavailable)"
-    )
+    if report.subtitles_embedded and report.subtitle_sidecars:
+        sidecar_names = ", ".join(p.name for p in report.subtitle_sidecars)
+        sub_summary = f"Soft-embedded (mov_text) + {sidecar_names}"
+    elif report.subtitles_embedded:
+        sub_summary = f"Soft-embedded (mov_text) + .srt ({report.subtitles_episodes}/{len(ordered_files)} eps)"
+    else:
+        sub_summary = "None (burned-in or unavailable)"
     proc_log.log(
         f"STITCH_DONE | file={out_path.name} | eps={len(ordered_files)}/{len(selected_episodes)} | "
         f"dur={report.duration:.1f}s | size={size_mb:.1f}MB | source={report.source_quality_summary} | "
@@ -856,9 +1162,13 @@ async def run_drama_pipeline(
         complete=not is_incomplete,
     )
 
-    if delete_after and not failed:
+    if delete_after and not failed and not ai_subtitles:
         shutil.rmtree(ep_dir, ignore_errors=True)
         console.print("[dim]Cleaned up temporary episode files.[/dim]")
+    elif ai_subtitles and delete_episodes_override is not True:
+        console.print(
+            f"[dim]Kept episodes & per-episode .srt files in {ep_dir} (for inspection / future re-translation).[/dim]"
+        )
     elif delete_after and failed:
         console.print("[yellow]Kept temporary episode files because some episodes failed (re-run to resume).[/yellow]")
 
@@ -1251,11 +1561,36 @@ def settings_menu(config: dict[str, Any]) -> None:
             "Soft subtitles (embed mov_text + .srt when available)",
             "Yes" if s.get("soft_subtitles", True) else "No",
         )
+        table.add_row(
+            "11",
+            "Gemini API key (stored locally in .env)",
+            _mask_api_key(load_gemini_api_key()),
+        )
+        table.add_row(
+            "12",
+            "Gemini translation model",
+            str(s.get("gemini_model", DEFAULT_GEMINI_MODEL)),
+        )
+        table.add_row(
+            "13",
+            "AI subtitle target language (en / fa / en+fa / none)",
+            str(s.get("ai_target_lang", "en")),
+        )
+        table.add_row(
+            "14",
+            "Local GPU STT engine (paraformer-zh / sensevoice / faster-whisper)",
+            str(s.get("asr_engine", "paraformer-zh")),
+        )
+        table.add_row(
+            "15",
+            "Gemini daily free-tier RPD budget estimate",
+            str(s.get("gemini_daily_rpd_budget", 250)),
+        )
         console.print()
         console.print(table)
         choice = Prompt.ask(
             "Choose setting to edit (or 'b' to go back)",
-            choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "b"],
+            choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "b"],
             default="b",
         )
         if choice == "b":
@@ -1301,6 +1636,44 @@ def settings_menu(config: dict[str, Any]) -> None:
             s["site_priority"] = final_prio
         elif choice == "10":
             s["soft_subtitles"] = not bool(s.get("soft_subtitles", True))
+        elif choice == "11":
+            new_key = Prompt.ask("Paste Gemini API key (saved locally to .env, ignored by git)").strip()
+            if new_key:
+                save_gemini_api_key(new_key)
+                console.print("[green]Saved GEMINI_API_KEY to local .env.[/green]")
+                if Confirm.ask("Test API key connection now?", default=True):
+                    res = test_gemini_connection(model=str(s.get("gemini_model", DEFAULT_GEMINI_MODEL)))
+                    if res.get("ok"):
+                        console.print(
+                            f"[green]Connection OK![/green] Model={res['model']} | "
+                            f"Latency={res['latency_ms']}ms | Tokens={res['total_tokens']}"
+                        )
+                    else:
+                        console.print(f"[bold red]Connection failed:[/bold red] {res.get('error')}")
+            continue
+        elif choice == "12":
+            s["gemini_model"] = Prompt.ask(
+                "Gemini model",
+                choices=["gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"],
+                default=str(s.get("gemini_model", DEFAULT_GEMINI_MODEL)),
+            )
+        elif choice == "13":
+            s["ai_target_lang"] = Prompt.ask(
+                "Default AI subtitle target language",
+                choices=["en", "fa", "en+fa", "none"],
+                default=str(s.get("ai_target_lang", "en")),
+            )
+        elif choice == "14":
+            s["asr_engine"] = Prompt.ask(
+                "Local GPU STT engine",
+                choices=["paraformer-zh", "sensevoice", "faster-whisper"],
+                default=str(s.get("asr_engine", "paraformer-zh")),
+            )
+        elif choice == "15":
+            s["gemini_daily_rpd_budget"] = IntPrompt.ask(
+                "Estimated daily Free-Tier request budget (for usage display)",
+                default=int(s.get("gemini_daily_rpd_budget", 250)),
+            )
         save_config(config)
         console.print("[green]Settings saved.[/green]")
 
@@ -1459,6 +1832,238 @@ def search_menu(
             console.print(f"[yellow]Already in {DEFAULT_QUEUE_FILE.name}.[/yellow]")
 
 
+def api_usage_menu(config: dict[str, Any]) -> None:
+    while True:
+        _render_api_usage_summary(config, show_recent=True)
+        console.print(
+            "\n  [cyan][1][/cyan] Run 1-call Gemini connection test\n"
+            "  [cyan][b][/cyan] Back\n"
+        )
+        pick = Prompt.ask("Action", choices=["1", "b"], default="b")
+        if pick == "b":
+            return
+        model = str(config["settings"].get("gemini_model", DEFAULT_GEMINI_MODEL))
+        with console.status(f"[cyan]Testing Gemini API ({model})...[/cyan]"):
+            res = test_gemini_connection(model=model)
+        if res.get("ok"):
+            console.print(
+                f"[green]Gemini API OK![/green] Model={res['model']} | Reply={res['reply']!r} | "
+                f"Latency={res['latency_ms']}ms | Tokens={res['total_tokens']}"
+            )
+        else:
+            console.print(f"[bold red]Gemini API test failed:[/bold red] {res.get('error')}")
+
+
+def _prompt_ai_subtitle_options(config: dict[str, Any]) -> dict[str, Any]:
+    s = config["settings"]
+    src_lang = Prompt.ask(
+        "Source audio language",
+        choices=["zh", "ja", "ko", "en", "auto"],
+        default=str(s.get("asr_source_lang", "zh")),
+    )
+    default_engine = "paraformer-zh" if src_lang == "zh" else ("sensevoice" if src_lang in ("ja", "ko") else "faster-whisper")
+    engine = Prompt.ask(
+        "Local GPU STT engine",
+        choices=["paraformer-zh", "sensevoice", "faster-whisper"],
+        default=default_engine,
+    )
+    console.print(
+        "\n  [cyan][1][/cyan] English ([bold]en[/bold]) — keeps both source .srt + .en.srt\n"
+        "  [cyan][2][/cyan] Persian / فارسی ([bold]fa[/bold]) — keeps both source .srt + .fa.srt\n"
+        "  [cyan][3][/cyan] Both English & Persian ([bold]en+fa[/bold]) — keeps source + .en.srt + .fa.srt\n"
+        "  [cyan][4][/cyan] Local STT only (no API translation — keeps source .srt only)\n"
+    )
+    tgt_map = {"1": "en", "2": "fa", "3": "en+fa", "4": "none"}
+    cur_tgt = str(s.get("ai_target_lang", "en"))
+    def_pick = {"en": "1", "fa": "2", "en+fa": "3", "none": "4"}.get(cur_tgt, "1")
+    tgt_pick = Prompt.ask("Translation target", choices=["1", "2", "3", "4"], default=def_pick)
+    target_lang = tgt_map[tgt_pick]
+    model = str(s.get("gemini_model", DEFAULT_GEMINI_MODEL))
+
+    if target_lang != "none" and not load_gemini_api_key():
+        console.print("[yellow]No GEMINI_API_KEY found in .env.[/yellow]")
+        entered = Prompt.ask("Paste your free Google AI Studio API key (or press ENTER for STT-only)").strip()
+        if entered:
+            save_gemini_api_key(entered)
+            console.print("[green]Saved GEMINI_API_KEY to local .env.[/green]")
+        else:
+            target_lang = "none"
+
+    return {
+        "source_lang": src_lang,
+        "asr_engine": engine,
+        "target_lang": target_lang,
+        "gemini_model": model,
+    }
+
+
+def _resume_ai_subtitles_local_folder(config: dict[str, Any]) -> None:
+    out_root = get_output_dir(config)
+    candidates: list[tuple[Path, list[Path]]] = []
+    if out_root.exists():
+        for d in sorted(out_root.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+            ep_dir = d / "episodes"
+            if ep_dir.is_dir():
+                eps = sorted(ep_dir.glob("ep_*.mp4"))
+                if eps:
+                    candidates.append((d, eps))
+
+    if not candidates:
+        console.print(f"[yellow]No saved episode folders found under {out_root}.[/yellow]")
+        return
+
+    table = Table(title="Saved Drama Episode Folders (Ready for AI Subtitles / Resume)", border_style="cyan")
+    table.add_column("#", style="cyan", justify="right")
+    table.add_column("Drama Folder", style="bold white")
+    table.add_column("Episodes", style="green", justify="right")
+    for i, (folder, eps) in enumerate(candidates[:20], start=1):
+        table.add_row(str(i), folder.name, str(len(eps)))
+    console.print()
+    console.print(table)
+
+    pick_raw = Prompt.ask("Select folder # (or press ENTER to cancel)", default="").strip()
+    if not pick_raw.isdigit():
+        return
+    idx = int(pick_raw)
+    if not (1 <= idx <= min(20, len(candidates))):
+        return
+
+    series_dir, eps = candidates[idx - 1]
+    ep_dir = series_dir / "episodes"
+    series_title = series_dir.name
+    ai_cfg = _prompt_ai_subtitle_options(config)
+
+    ep_items: list[tuple[int, Path, str]] = []
+    for p in eps:
+        m = re.search(r"ep_(\d+)", p.stem)
+        ep_num = int(m.group(1)) if m else (len(ep_items) + 1)
+        ep_items.append((ep_num, p, f"Episode {ep_num}"))
+    ep_items.sort(key=lambda x: x[0])
+
+    proc_log = ProcessLogger(series_dir)
+    proc_log.log(f"LOCAL_AI_SUBS_START | series={series_title} | eps={len(ep_items)} | cfg={ai_cfg}")
+    sound_style = resolve_sound_style(config["settings"].get("completion_sound", "guitar"))
+
+    try:
+        tracks = _run_ai_subtitles_stage(
+            ep_items,
+            ep_dir,
+            series_dir,
+            series_title,
+            ai_cfg,
+            config,
+            proc_log,
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Paused by user. All progress & checkpoints were saved.[/yellow]")
+        return
+    except Exception as exc:
+        proc_log.log(f"LOCAL_AI_SUBS_PAUSED | {exc}")
+        console.print(
+            Panel.fit(
+                f"[bold red]AI Subtitle Generation Paused / Failed[/bold red]\n"
+                f"Reason: [yellow]{exc}[/yellow]\n"
+                f"Episodes & checkpoints are safely kept in [cyan]{series_dir}[/cyan].",
+                border_style="red",
+            )
+        )
+        _render_api_usage_summary(config, show_recent=False)
+        play_error_tone(sound_style)
+        return
+
+    ep_indices = [x[0] for x in ep_items]
+    ep_range_label = _format_episode_range(ep_indices)
+    safe_title = sanitize_filename(series_title)
+    final_template_path = series_dir / f"{safe_title} [{ep_range_label}] [{{quality}}].mp4"
+    ordered_files = [(p, lbl) for _i, p, lbl in ep_items]
+
+    stitch_progress = Progress(
+        SpinnerColumn(),
+        TextColumn("[bold green]{task.description}[/bold green]"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+    )
+    stage_tasks: dict[str, Any] = {}
+
+    def _on_stitch(stage_id: str, label: str, done: int, total: int) -> None:
+        if stage_id not in stage_tasks:
+            stage_tasks[stage_id] = stitch_progress.add_task(label, total=max(1, total))
+        stitch_progress.update(stage_tasks[stage_id], description=label, completed=done, total=max(1, total))
+
+    with stitch_progress:
+        report = stitch_episodes(
+            ordered_files,
+            final_template_path,
+            series_title=series_title,
+            add_chapters=bool(config["settings"].get("add_chapters", True)),
+            use_gpu=bool(config["settings"].get("use_gpu_encoding", True)),
+            progress_cb=_on_stitch,
+            premerged_subtitles=tracks,
+        )
+
+    sidecar_names = ", ".join(p.name for p in report.subtitle_sidecars)
+    console.print(
+        Panel.fit(
+            f"[bold green]Done! Stitched with soft subtitles.[/bold green]\n"
+            f"Video: [bold]{report.output_path}[/bold]\n"
+            f"Subtitles: [cyan]{sidecar_names}[/cyan]\n"
+            f"[dim]Episodes & checkpoints kept in {ep_dir}[/dim]",
+            title="AI Subtitled Drama Created",
+            border_style="green",
+        )
+    )
+    play_drama_done(sound_style)
+
+
+def ai_subtitle_menu(config: dict[str, Any]) -> None:
+    console.print(
+        Panel.fit(
+            "[bold magenta]Download, Generate AI Subtitles & Stitch (Single Drama Only)[/bold magenta]\n"
+            "[white]1. Episode-by-episode local GPU Speech-to-Text (clean episode boundaries, $0)[/white]\n"
+            "[white]2. Gemini API whole-series translation with glossary, retries & checkpoint resume[/white]\n"
+            "[white]3. Lossless soft-subtitle mux (mov_text) + keeps source & translated .srt files[/white]",
+            border_style="magenta",
+        )
+    )
+    console.print(
+        "  [cyan][1][/cyan] Download a drama URL + Generate AI Subtitles & Stitch\n"
+        "  [cyan][2][/cyan] Resume / Generate AI Subtitles for an existing downloaded drama folder\n"
+        "  [cyan][b][/cyan] Back\n"
+    )
+    mode = Prompt.ask("Choose mode", choices=["1", "2", "b"], default="1")
+    if mode == "b":
+        return
+    if mode == "2":
+        _resume_ai_subtitles_local_folder(config)
+        return
+
+    url = Prompt.ask("\nPaste the single drama URL").strip()
+    if not url:
+        return
+    ai_cfg = _prompt_ai_subtitle_options(config)
+
+    try:
+        asyncio.run(
+            run_drama_pipeline(
+                url,
+                config,
+                interactive=True,
+                delete_episodes_override=False,  # Always keep episodes for retry/inspection!
+                ai_subtitles=ai_cfg,
+            )
+        )
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Paused by user. Downloaded episodes & checkpoints are safely kept.[/yellow]")
+    except DRMProtectedError as drm_exc:
+        console.print(f"\n[bold red]DRM Protected:[/bold red] {drm_exc}")
+        play_error_tone(resolve_sound_style(config["settings"].get("completion_sound", "guitar")))
+    except Exception as exc:
+        console.print(f"\n[bold red]Error:[/bold red] {exc}")
+        play_error_tone(resolve_sound_style(config["settings"].get("completion_sound", "guitar")))
+
+
 def interactive_loop() -> None:
     config = load_config()
     console.print(
@@ -1473,25 +2078,31 @@ def interactive_loop() -> None:
         console.print(
             "\n  [cyan][1][/cyan] Download & Stitch a Drama\n"
             "  [cyan][2][/cyan] Batch Queue (multiple dramas one by one)\n"
-            "  [cyan][3][/cyan] Search Dramas Across All Sites\n"
-            "  [cyan][4][/cyan] Manage Site Domains (mirrors / blocked URLs)\n"
-            "  [cyan][5][/cyan] View Download History\n"
-            "  [cyan][6][/cyan] Settings\n"
-            "  [cyan][7][/cyan] Exit\n"
+            "  [cyan][3][/cyan] Download, Generate AI Subtitles & Stitch [dim](Single Drama — GPU STT + Gemini)[/dim]\n"
+            "  [cyan][4][/cyan] Search Dramas Across All Sites\n"
+            "  [cyan][5][/cyan] Manage Site Domains (mirrors / blocked URLs)\n"
+            "  [cyan][6][/cyan] View Download History\n"
+            "  [cyan][7][/cyan] View Gemini API Usage & Quota Log\n"
+            "  [cyan][8][/cyan] Settings\n"
+            "  [cyan][9][/cyan] Exit\n"
         )
-        choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6", "7"], default="1")
-        if choice == "7":
+        choice = Prompt.ask("Select option", choices=["1", "2", "3", "4", "5", "6", "7", "8", "9"], default="1")
+        if choice == "9":
             console.print("[dim]Goodbye![/dim]")
             return
         elif choice == "2":
             batch_queue_menu(config)
         elif choice == "3":
-            search_menu(config)
+            ai_subtitle_menu(config)
         elif choice == "4":
-            manage_sites_menu(config)
+            search_menu(config)
         elif choice == "5":
-            history_menu()
+            manage_sites_menu(config)
         elif choice == "6":
+            history_menu()
+        elif choice == "7":
+            api_usage_menu(config)
+        elif choice == "8":
             settings_menu(config)
         elif choice == "1":
             url = Prompt.ask("\nPaste the drama URL").strip()
@@ -1556,11 +2167,20 @@ def main() -> None:
     parser.add_argument("--headless", action="store_true", help="Force headless browser mode")
     parser.add_argument("--no-sound", action="store_true", help="Disable completion sound for this run")
     parser.add_argument("--hibernate", action="store_true", help="Hibernate Windows automatically when finished")
+    parser.add_argument("--ai-subs", action="store_true", help="Generate AI soft subtitles (single drama only: local GPU STT + Gemini)")
+    parser.add_argument("--src-lang", help="Source audio language for --ai-subs (default: zh)")
+    parser.add_argument("--target-lang", choices=["en", "fa", "en+fa", "none"], help="Translation target for --ai-subs")
+    parser.add_argument("--asr-engine", choices=["paraformer-zh", "sensevoice", "faster-whisper"], help="Local GPU STT engine")
+    parser.add_argument("--usage", action="store_true", help="Show Gemini API usage & free-tier quota summary")
     args = parser.parse_args()
 
     config = load_config()
     del_override = False if args.keep_episodes else (True if args.delete_episodes else None)
     vis_override = True if args.visible else (False if args.headless else None)
+
+    if args.usage:
+        _render_api_usage_summary(config, show_recent=True)
+        return
 
     if args.search:
         summary = asyncio.run(
@@ -1572,6 +2192,9 @@ def main() -> None:
         return
 
     if args.queue:
+        if args.ai_subs:
+            console.print("[bold red]--ai-subs is single-drama only and cannot be combined with --queue.[/bold red]")
+            raise SystemExit(1)
         if not args.queue.exists():
             console.print(f"[red]Queue file not found:[/red] {args.queue}")
             raise SystemExit(1)
@@ -1596,6 +2219,18 @@ def main() -> None:
         interactive_loop()
         return
 
+    ai_sub_cfg: dict[str, Any] | None = None
+    if args.ai_subs:
+        s = config["settings"]
+        ai_sub_cfg = {
+            "source_lang": args.src_lang or s.get("asr_source_lang", "zh"),
+            "asr_engine": args.asr_engine or s.get("asr_engine", "paraformer-zh"),
+            "target_lang": args.target_lang or s.get("ai_target_lang", "en"),
+            "gemini_model": s.get("gemini_model", DEFAULT_GEMINI_MODEL),
+        }
+        if del_override is None:
+            del_override = False  # Keep episodes by default for retry/inspection
+
     asyncio.run(
         run_drama_pipeline(
             args.url,
@@ -1608,6 +2243,7 @@ def main() -> None:
             interactive=False,
             play_sound=not args.no_sound,
             hibernate_after=args.hibernate,
+            ai_subtitles=ai_sub_cfg,
         )
     )
 

@@ -50,6 +50,7 @@ I built **Drama Stitcher** as a personal-use local media pipeline to turn fragme
 - **Dual `ffprobe` Quality Audit & Smart Naming:** Inspects every downloaded episode *and* the final stitched movie with `ffprobe`, naming files cleanly like `Drama Title [Ep 1-60] [720p].mp4`.
 - **Lossless Stitching with GPU Hardware Fallback:** Uses FFmpeg stream copy (`-c copy`) when codecs match—stitching 50–60 episodes in seconds—and automatically normalizes mixed-resolution clips using GPU hardware encoding (`NVIDIA NVENC`, `Intel QuickSync`, `AMD AMF`, or `Windows MF`, with CPU fallback) and live progress bars.
 - **Native MP4 Chapter Markers & Soft Subtitles:** Embeds `Episode 1`, `Episode 2`, … chapter metadata AND automatically merges any per-episode `.vtt`/`.srt` subtitles into a synced **soft subtitle track** (`mov_text` inside the `.mp4` + matching `.srt` sidecar — zero hard-burning, toggleable ON/OFF in any player).
+- **Optional AI Subtitle Pipeline (`[3]` Single Drama — Local GPU STT + Gemini Free Tier):** For unsubtitled non-English (e.g. Chinese) dramas, runs local GPU Speech-to-Text (`FunASR Paraformer-Zh` / `SenseVoiceSmall` / `faster-whisper`) **episode-by-episode** before stitching—avoiding mid-sentence slicing—then translates the merged series with Gemini API (`google-genai`) into **English**, **Persian / فارسی**, or both, with character-glossary locking, retries, per-batch checkpoint resume, and a persistent daily/weekly API usage log (`[7]`).
 
 ### Interactive UX & Automation
 - **Rich Interactive TUI + Direct CLI:** Use the guided menu (or double-click `run.bat`) for everyday runs, or pass flags directly for scripted workflows.
@@ -122,11 +123,13 @@ python -m venv .venv
 | :---: | :--- |
 | `[1]` | Download & stitch a single drama URL |
 | `[2]` | Batch Queue — paste multiple URLs or load `queue.txt` |
-| `[3]` | Search drama titles across all supported sites |
-| `[4]` | Manage Site Domains (add/update mirrors or URL patterns) |
-| `[5]` | View Download History |
-| `[6]` | Settings (default quality, auto-cleanup, completion chimes) |
-| `[7]` | Exit |
+| `[3]` | Download, Generate AI Subtitles & Stitch *(Single Drama — Local GPU STT + Gemini)* |
+| `[4]` | Search drama titles across all supported sites |
+| `[5]` | Manage Site Domains (add/update mirrors or URL patterns) |
+| `[6]` | View Download History |
+| `[7]` | View Gemini API Usage & Quota Log |
+| `[8]` | Settings (quality, cleanup, chimes, Gemini API key & AI subtitle options) |
+| `[9]` | Exit |
 
 > [!TIP]
 > While any single download or overnight batch queue is running, press **`H`** to toggle **Hibernate When Done** on or off live—no need to restart the job.
@@ -164,6 +167,11 @@ python -m venv .venv
 | `--headless` | Force headless browser mode |
 | `--no-sound` | Disable completion chime for this run |
 | `--hibernate` | Hibernate Windows automatically (60s countdown) when finished |
+| `--ai-subs` | Enable local GPU STT + Gemini translation (single drama only) |
+| `--src-lang <lang>` | Source audio language for `--ai-subs` (default: `zh`) |
+| `--target-lang <lang>` | Translation target (`en`, `fa`, `en+fa`, `none`) |
+| `--asr-engine <name>` | Local GPU STT engine (`paraformer-zh`, `sensevoice`, `faster-whisper`) |
+| `--usage` | Print persistent Gemini API usage & free-tier quota summary |
 
 </details>
 
@@ -202,6 +210,9 @@ drama-stitcher/
 │   ├── downloader.py        # Concurrent MP4 / HLS downloader with resume
 │   ├── stitcher.py          # Dual ffprobe audit, lossless/GPU FFmpeg stitcher & chapters
 │   ├── subtitles.py         # WebVTT/SRT fetcher & timeline-synced soft subtitle merger
+│   ├── asr.py               # Local GPU episode-by-episode STT (FunASR / faster-whisper)
+│   ├── translator.py        # Gemini API subtitle translator with glossary & checkpoint resume
+│   ├── usage_log.py         # Persistent daily/weekly Gemini API usage & quota tracker
 │   ├── history.py           # Duplicate-aware download history
 │   ├── notify.py            # Synthesized acoustic guitar & felt piano chimes
 │   ├── power.py             # Live [H] hotkey Windows hibernate controller
