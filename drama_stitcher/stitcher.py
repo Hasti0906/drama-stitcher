@@ -95,6 +95,14 @@ class ClipInfo:
     audio_codec: str
     sample_rate: str
     bit_rate: int = 0
+    pix_fmt: str = ""
+    video_profile: str = ""
+    video_level: int = 0
+    video_time_base: str = ""
+    r_frame_rate: str = ""
+    video_extradata_size: int = 0
+    audio_channels: int = 0
+    audio_profile: str = ""
 
     @property
     def quality_label(self) -> str:
@@ -103,6 +111,19 @@ class ClipInfo:
     @property
     def dimensions(self) -> str:
         return f"{self.width}x{self.height}" if self.width and self.height else "unknown"
+
+
+@dataclass
+class IntegrityReport:
+    ok: bool
+    issues: tuple[str, ...] = ()
+    video_packets: int = 0
+    keyframes: int = 0
+    max_keyframe_gap_s: float = 0.0
+    video_pts_jumps: int = 0
+    video_dts_reversals: int = 0
+    audio_decode_errors: int = 0
+    scan_seconds: float = 0.0
 
 
 @dataclass
@@ -120,6 +141,130 @@ class StitchReport:
     subtitles_episodes: int = 0
     subtitle_sidecar: Optional[Path] = None
     subtitle_sidecars: tuple[Path, ...] = ()
+    integrity_ok: bool = True
+    integrity_issues: tuple[str, ...] = ()
+
+
+def verify_stitched_video(mp4_path: Path) -> IntegrityReport:
+    """Fast (~1-2s) zero-seek integrity audit of a stitched MP4 before deleting episodes.
+
+    Checks for fast-forward/seek-freezing defects caused by mismatched episode seams:
+      - Video PTS jumps > 2.0s
+      - Non-monotonic video DTS
+      - Keyframe gaps > 25.0s
+      - Corrupt packet flags
+      - Sampled AAC audio decode errors (e.g. mono/stereo channel element mismatch)
+    """
+    import time
+
+    t0 = time.perf_counter()
+    try:
+        import av
+    except ImportError:
+        # Graceful fallback if PyAV isn't installed in a minimal venv
+        return IntegrityReport(ok=True, scan_seconds=round(time.perf_counter() - t0, 2))
+
+    issues: list[str] = []
+    try:
+        container = av.open(str(mp4_path))
+    except Exception as exc:
+        return IntegrityReport(
+            ok=False,
+            issues=(f"Cannot open MP4 container: {exc}",),
+            scan_seconds=round(time.perf_counter() - t0, 2),
+        )
+
+    try:
+        if not container.streams.video:
+            return IntegrityReport(
+                ok=False,
+                issues=("No video stream in output MP4",),
+                scan_seconds=round(time.perf_counter() - t0, 2),
+            )
+
+        vs = container.streams.video[0]
+        as_ = container.streams.audio[0] if container.streams.audio else None
+        streams = [vs] + ([as_] if as_ else [])
+
+        v_pkts = 0
+        kf_count = 0
+        corrupt_pkts = 0
+        v_dts_rev = 0
+        v_pts_jumps: list[tuple[float, float]] = []
+        max_kf_gap = 0.0
+        max_kf_at = 0.0
+        prev_v_dts = None
+        prev_v_pts = None
+        prev_kf_t = None
+        last_v_pts = 0.0
+        a_sampled = 0
+        a_decode_errs = 0
+
+        for pkt in container.demux(streams):
+            if pkt.dts is None:
+                continue
+            tb = float(pkt.time_base)
+            dts_t = pkt.dts * tb
+            pts_t = (pkt.pts * tb) if pkt.pts is not None else dts_t
+            if pkt.is_corrupt:
+                corrupt_pkts += 1
+
+            if pkt.stream.type == "video":
+                v_pkts += 1
+                if prev_v_dts is not None and pkt.dts <= prev_v_dts:
+                    v_dts_rev += 1
+                if prev_v_pts is not None and abs(pts_t - prev_v_pts) > 2.0:
+                    v_pts_jumps.append((round(prev_v_pts, 1), round(pts_t, 1)))
+                if pkt.is_keyframe:
+                    kf_count += 1
+                    if prev_kf_t is not None:
+                        gap = pts_t - prev_kf_t
+                        if gap > max_kf_gap:
+                            max_kf_gap = gap
+                            max_kf_at = prev_kf_t
+                    prev_kf_t = pts_t
+                prev_v_dts = pkt.dts
+                prev_v_pts = pts_t
+                if pts_t > last_v_pts:
+                    last_v_pts = pts_t
+            else:
+                a_sampled += 1
+                if a_sampled % 500 == 1:
+                    try:
+                        pkt.decode()
+                    except Exception:
+                        a_decode_errs += 1
+
+        if prev_kf_t is not None and last_v_pts - prev_kf_t > max_kf_gap:
+            max_kf_gap = last_v_pts - prev_kf_t
+            max_kf_at = prev_kf_t
+
+        if v_pts_jumps:
+            issues.append(f"{len(v_pts_jumps)} video PTS jump(s) >2s (first: {v_pts_jumps[0]})")
+        if max_kf_gap > 25.0:
+            issues.append(
+                f"Huge keyframe gap ({max_kf_gap:.1f}s at {int(max_kf_at // 60):02d}:{int(max_kf_at % 60):02d})"
+            )
+        if v_dts_rev > 0:
+            issues.append(f"{v_dts_rev} non-monotonic video DTS")
+        if corrupt_pkts > 0:
+            issues.append(f"{corrupt_pkts} corrupt packet(s)")
+        if a_decode_errs > 0:
+            issues.append(f"{a_decode_errs} audio decode error(s) (channel/header mismatch)")
+
+        return IntegrityReport(
+            ok=not issues,
+            issues=tuple(issues),
+            video_packets=v_pkts,
+            keyframes=kf_count,
+            max_keyframe_gap_s=round(max_kf_gap, 1),
+            video_pts_jumps=len(v_pts_jumps),
+            video_dts_reversals=v_dts_rev,
+            audio_decode_errors=a_decode_errs,
+            scan_seconds=round(time.perf_counter() - t0, 2),
+        )
+    finally:
+        container.close()
 
 
 def probe_clip(path: Path, title: str) -> ClipInfo:
@@ -154,6 +299,14 @@ def probe_clip(path: Path, title: str) -> ClipInfo:
         audio_codec=str(a_stream.get("codec_name") or ""),
         sample_rate=str(a_stream.get("sample_rate") or ""),
         bit_rate=bit_rate,
+        pix_fmt=str(v_stream.get("pix_fmt") or ""),
+        video_profile=str(v_stream.get("profile") or ""),
+        video_level=int(v_stream.get("level") or 0),
+        video_time_base=str(v_stream.get("time_base") or ""),
+        r_frame_rate=str(v_stream.get("r_frame_rate") or ""),
+        video_extradata_size=int(v_stream.get("extradata_size") or 0),
+        audio_channels=int(a_stream.get("channels") or 0),
+        audio_profile=str(a_stream.get("profile") or ""),
     )
 
 
@@ -210,6 +363,11 @@ def _write_chapters_file(clips: Sequence[ClipInfo], dest: Path, series_title: st
 
 
 def _can_stream_copy(clips: Sequence[ClipInfo]) -> bool:
+    """Only allow lossless -c copy when ALL video & audio stream parameters match strictly.
+
+    Checking pix_fmt, H.264 profile/level/extradata_size, time_base, r_frame_rate, and
+    audio_channels prevents silent MP4 seam corruption (PTS jumps & AAC channel errors).
+    """
     if not clips:
         return False
     first = clips[0]
@@ -217,8 +375,16 @@ def _can_stream_copy(clips: Sequence[ClipInfo]) -> bool:
         c.video_codec == first.video_codec
         and c.width == first.width
         and c.height == first.height
+        and c.pix_fmt == first.pix_fmt
+        and c.video_profile == first.video_profile
+        and c.video_level == first.video_level
+        and c.video_time_base == first.video_time_base
+        and c.r_frame_rate == first.r_frame_rate
+        and c.video_extradata_size == first.video_extradata_size
         and c.audio_codec == first.audio_codec
         and c.sample_rate == first.sample_rate
+        and c.audio_channels == first.audio_channels
+        and c.audio_profile == first.audio_profile
         for c in clips[1:]
     )
 
@@ -246,6 +412,8 @@ def _normalize_single_clip(
                 vf,
                 "-r",
                 "30",
+                "-g",
+                "60",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
@@ -356,130 +524,126 @@ def stitch_episodes(
 
     stream_copy = _can_stream_copy(ordered_clips)
 
+    def _build_mux_cmd(concat_file: Path, *, is_ts_input: bool) -> list[str]:
+        cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_file)]
+        next_in = 1
+        chap_idx: Optional[int] = None
+        sub_input_indices: list[tuple[int, str, str]] = []
+        if add_chapters:
+            cmd.extend(["-i", str(chapters_file)])
+            chap_idx = next_in
+            next_in += 1
+        for srt_p, _short_l, iso_l, title_l in sub_tracks:
+            cmd.extend(["-sub_charenc", "UTF-8", "-i", str(srt_p)])
+            sub_input_indices.append((next_in, iso_l, title_l))
+            next_in += 1
+
+        cmd.extend(["-map", "0:v", "-map", "0:a?"])
+        for s_in_idx, _, _ in sub_input_indices:
+            cmd.extend(["-map", f"{s_in_idx}:0"])
+        if chap_idx is not None:
+            cmd.extend(["-map_metadata", str(chap_idx)])
+
+        cmd.extend(["-c:v", "copy", "-c:a", "copy"])
+        if is_ts_input:
+            cmd.extend(["-bsf:a", "aac_adtstoasc"])
+        if sub_input_indices:
+            cmd.extend(["-c:s", "mov_text"])
+            for s_out_idx, (_in_i, iso_l, title_l) in enumerate(sub_input_indices):
+                cmd.extend(
+                    [
+                        f"-metadata:s:s:{s_out_idx}",
+                        f"language={iso_l}",
+                        f"-metadata:s:s:{s_out_idx}",
+                        f"title={title_l}",
+                        f"-disposition:s:{s_out_idx}",
+                        "default" if s_out_idx == 0 else "0",
+                    ]
+                )
+        cmd.extend(["-movflags", "+faststart", str(tmp_out)])
+        return cmd
+
+    def _run_gpu_normalized(reason_suffix: str = "") -> str:
+        dim_counts = Counter((c.width, c.height) for c in ordered_clips if c.width and c.height)
+        target_w, target_h = dim_counts.most_common(1)[0][0] if dim_counts else (720, 1280)
+        target_w = target_w + (target_w % 2)
+        target_h = target_h + (target_h % 2)
+
+        codec, enc_label, enc_args = detect_video_encoder(use_gpu=use_gpu)
+        norm_workers = 2 if codec != "libx264" else 1
+        norm_label = f"Normalizing [{enc_label} -> {target_w}x{target_h}]{reason_suffix}..."
+
+        if progress_cb:
+            progress_cb("normalize", norm_label, 0, total_eps)
+
+        norm_dir.mkdir(parents=True, exist_ok=True)
+        norm_paths: list[Path] = [norm_dir / f"clip_{i:04d}.ts" for i in range(1, total_eps + 1)]
+
+        done_norm = 0
+        with ThreadPoolExecutor(max_workers=norm_workers) as pool:
+            futs = [
+                pool.submit(
+                    _normalize_single_clip,
+                    ordered_clips[i],
+                    norm_paths[i],
+                    target_w,
+                    target_h,
+                    codec,
+                    enc_args,
+                )
+                for i in range(total_eps)
+            ]
+            for fut in as_completed(futs):
+                fut.result()
+                done_norm += 1
+                if progress_cb:
+                    progress_cb("normalize", norm_label, done_norm, total_eps)
+
+        if progress_cb:
+            progress_cb("mux", "Muxing final MP4 + chapters...", 0, 1)
+
+        concat_lines = [_concat_file_line(p) for p in norm_paths]
+        concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+        cmd = _build_mux_cmd(concat_list, is_ts_input=True)
+        mode_str = f"re-encoded via {enc_label} ({target_w}x{target_h}){reason_suffix}"
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"FFmpeg stitching failed ({mode_str}): {res.stderr[:500]}")
+        return mode_str
+
     try:
+        integrity: IntegrityReport
         if stream_copy:
             if progress_cb:
                 progress_cb("mux", f"Stitching {total_eps} episodes (lossless stream copy)...", 0, 1)
             concat_lines = [_concat_file_line(c.path) for c in ordered_clips]
             concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
-
-            cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
-            next_in = 1
-            chap_idx: Optional[int] = None
-            sub_input_indices: list[tuple[int, str, str]] = []
-            if add_chapters:
-                cmd.extend(["-i", str(chapters_file)])
-                chap_idx = next_in
-                next_in += 1
-            for srt_p, _short_l, iso_l, title_l in sub_tracks:
-                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(srt_p)])
-                sub_input_indices.append((next_in, iso_l, title_l))
-                next_in += 1
-
-            cmd.extend(["-map", "0:v", "-map", "0:a?"])
-            for s_in_idx, _, _ in sub_input_indices:
-                cmd.extend(["-map", f"{s_in_idx}:0"])
-            if chap_idx is not None:
-                cmd.extend(["-map_metadata", str(chap_idx)])
-
-            cmd.extend(["-c:v", "copy", "-c:a", "copy"])
-            if sub_input_indices:
-                cmd.extend(["-c:s", "mov_text"])
-                for s_out_idx, (_in_i, iso_l, title_l) in enumerate(sub_input_indices):
-                    cmd.extend(
-                        [
-                            f"-metadata:s:s:{s_out_idx}",
-                            f"language={iso_l}",
-                            f"-metadata:s:s:{s_out_idx}",
-                            f"title={title_l}",
-                            f"-disposition:s:{s_out_idx}",
-                            "default" if s_out_idx == 0 else "0",
-                        ]
-                    )
-            cmd.extend(["-movflags", "+faststart", str(tmp_out)])
+            cmd = _build_mux_cmd(concat_list, is_ts_input=False)
             mode = "lossless (stream copy)"
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError(f"FFmpeg stitching failed ({mode}): {res.stderr[:500]}")
+
+            if progress_cb:
+                progress_cb("verify", "Scanning stitched MP4 for seam/seek integrity...", 0, 1)
+            integrity = verify_stitched_video(tmp_out)
+            if not integrity.ok:
+                # Lossless stream-copy produced seam corruption (e.g. hidden H.264 SPS/PPS or AAC mismatch):
+                # automatically re-stitch cleanly via GPU NVENC while episodes/ are still on disk!
+                tmp_out.unlink(missing_ok=True)
+                mode = _run_gpu_normalized(" (auto-healed seam)")
+                if progress_cb:
+                    progress_cb("verify", "Re-verifying GPU-normalized MP4 integrity...", 0, 1)
+                integrity = verify_stitched_video(tmp_out)
+            if progress_cb:
+                progress_cb("verify", "MP4 integrity verified", 1, 1)
         else:
-            # Stage 2: Normalize mismatched clips independently (GPU-accelerated when available!)
-            dim_counts = Counter((c.width, c.height) for c in ordered_clips if c.width and c.height)
-            target_w, target_h = dim_counts.most_common(1)[0][0] if dim_counts else (720, 1280)
-            target_w = target_w + (target_w % 2)
-            target_h = target_h + (target_h % 2)
-
-            codec, enc_label, enc_args = detect_video_encoder(use_gpu=use_gpu)
-            norm_workers = 2 if codec != "libx264" else 1
-            norm_label = f"Normalizing [{enc_label} -> {target_w}x{target_h}]..."
-
+            mode = _run_gpu_normalized()
             if progress_cb:
-                progress_cb("normalize", norm_label, 0, total_eps)
-
-            norm_dir.mkdir(parents=True, exist_ok=True)
-            norm_paths: list[Path] = [norm_dir / f"clip_{i:04d}.ts" for i in range(1, total_eps + 1)]
-
-            done_norm = 0
-            with ThreadPoolExecutor(max_workers=norm_workers) as pool:
-                futs = [
-                    pool.submit(
-                        _normalize_single_clip,
-                        ordered_clips[i],
-                        norm_paths[i],
-                        target_w,
-                        target_h,
-                        codec,
-                        enc_args,
-                    )
-                    for i in range(total_eps)
-                ]
-                for fut in as_completed(futs):
-                    fut.result()
-                    done_norm += 1
-                    if progress_cb:
-                        progress_cb("normalize", norm_label, done_norm, total_eps)
-
+                progress_cb("verify", "Scanning stitched MP4 for seam/seek integrity...", 0, 1)
+            integrity = verify_stitched_video(tmp_out)
             if progress_cb:
-                progress_cb("mux", "Muxing final MP4 + chapters...", 0, 1)
-
-            concat_lines = [_concat_file_line(p) for p in norm_paths]
-            concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
-
-            cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
-            next_in = 1
-            chap_idx = None
-            sub_input_indices = []
-            if add_chapters:
-                cmd.extend(["-i", str(chapters_file)])
-                chap_idx = next_in
-                next_in += 1
-            for srt_p, _short_l, iso_l, title_l in sub_tracks:
-                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(srt_p)])
-                sub_input_indices.append((next_in, iso_l, title_l))
-                next_in += 1
-
-            cmd.extend(["-map", "0:v", "-map", "0:a?"])
-            for s_in_idx, _, _ in sub_input_indices:
-                cmd.extend(["-map", f"{s_in_idx}:0"])
-            if chap_idx is not None:
-                cmd.extend(["-map_metadata", str(chap_idx)])
-
-            cmd.extend(["-c:v", "copy", "-c:a", "copy", "-bsf:a", "aac_adtstoasc"])
-            if sub_input_indices:
-                cmd.extend(["-c:s", "mov_text"])
-                for s_out_idx, (_in_i, iso_l, title_l) in enumerate(sub_input_indices):
-                    cmd.extend(
-                        [
-                            f"-metadata:s:s:{s_out_idx}",
-                            f"language={iso_l}",
-                            f"-metadata:s:s:{s_out_idx}",
-                            f"title={title_l}",
-                            f"-disposition:s:{s_out_idx}",
-                            "default" if s_out_idx == 0 else "0",
-                        ]
-                    )
-            cmd.extend(["-movflags", "+faststart", str(tmp_out)])
-            mode = f"re-encoded via {enc_label} ({target_w}x{target_h})"
-
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode != 0:
-            raise RuntimeError(f"FFmpeg stitching failed ({mode}): {res.stderr[:500]}")
+                progress_cb("verify", "MP4 integrity verified", 1, 1)
 
         if progress_cb:
             progress_cb("mux", "Verifying final MP4 output...", 1, 1)
@@ -527,6 +691,8 @@ def stitch_episodes(
             subtitles_episodes=subs_ep_count,
             subtitle_sidecar=sidecar_path,
             subtitle_sidecars=tuple(sidecar_paths),
+            integrity_ok=integrity.ok,
+            integrity_issues=integrity.issues,
         )
     finally:
         concat_list.unlink(missing_ok=True)

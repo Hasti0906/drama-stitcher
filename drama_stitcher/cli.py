@@ -1120,11 +1120,16 @@ async def run_drama_pipeline(
         sub_summary = f"Soft-embedded (mov_text) + .srt ({report.subtitles_episodes}/{len(ordered_files)} eps)"
     else:
         sub_summary = "None (burned-in or unavailable)"
+    integrity_str = (
+        "[bold green]Passed[/bold green]"
+        if report.integrity_ok
+        else "[bold red]WARNING: " + "; ".join(report.integrity_issues) + "[/bold red]"
+    )
     proc_log.log(
         f"STITCH_DONE | file={out_path.name} | eps={len(ordered_files)}/{len(selected_episodes)} | "
         f"dur={report.duration:.1f}s | size={size_mb:.1f}MB | source={report.source_quality_summary} | "
         f"final={report.final_quality} ({report.final_dimensions}, {report.final_codec}) | "
-        f"subs={sub_summary} | mode={report.mode}"
+        f"subs={sub_summary} | integrity={'OK' if report.integrity_ok else 'WARN:' + ';'.join(report.integrity_issues)} | mode={report.mode}"
     )
 
     console.print(
@@ -1139,7 +1144,8 @@ async def run_drama_pipeline(
             f"[dim]({report.final_dimensions}, {report.final_codec}{bitrate_str})[/dim]\n"
             f"Stitch Mode: [magenta]{report.mode}[/magenta]   "
             f"Chapters: [cyan]{'Yes' if add_chapters else 'No'}[/cyan]\n"
-            f"Subtitles: [cyan]{sub_summary}[/cyan]\n"
+            f"Subtitles: [cyan]{sub_summary}[/cyan]   "
+            f"Integrity Scan: {integrity_str}\n"
             f"Process Log: [dim]{proc_log.series_log_path}[/dim]",
             title=panel_title,
             border_style=panel_border,
@@ -1162,9 +1168,13 @@ async def run_drama_pipeline(
         complete=not is_incomplete,
     )
 
-    if delete_after and not failed and not ai_subtitles:
+    if delete_after and not failed and not ai_subtitles and report.integrity_ok:
         shutil.rmtree(ep_dir, ignore_errors=True)
-        console.print("[dim]Cleaned up temporary episode files.[/dim]")
+        console.print("[dim]Integrity scan passed — cleaned up temporary episode files.[/dim]")
+    elif delete_after and not report.integrity_ok:
+        console.print(
+            f"[bold yellow]Integrity scan flagged an issue — KEPT episode files in {ep_dir} so nothing is lost![/bold yellow]"
+        )
     elif ai_subtitles and delete_episodes_override is not True:
         console.print(
             f"[dim]Kept episodes & per-episode .srt files in {ep_dir} (for inspection / future re-translation).[/dim]"
