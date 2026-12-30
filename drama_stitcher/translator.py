@@ -26,7 +26,7 @@ from pydantic import BaseModel, Field
 
 from .config import PROJECT_ROOT
 from .logger import ProcessLogger
-from .subtitles import _format_srt_time, parse_subtitles
+from .subtitles import _format_srt_time, fix_rtl_subtitle_text, is_rtl_lang, parse_subtitles
 from .usage_log import record_api_call
 
 # Callback signature: (done_batches, total_batches, status_message)
@@ -580,14 +580,20 @@ def translate_srt_file(
             progress_cb(b_idx, total_batches, f"Batch {b_idx}/{total_batches} saved")
 
     # Assemble final UTF-8 translated SRT preserving exact original timestamps
+    # For RTL languages (Persian/Arabic/etc.), apply Unicode BiDi RTL anchoring + UTF-8 BOM
+    # so punctuation (., ؟, !, ...) always renders cleanly at the visual left end of each line.
+    rtl = is_rtl_lang(tgt_code)
     srt_blocks: list[str] = []
     for idx, (st, en, orig_text) in enumerate(cues, start=1):
         txt = translated_map.get(str(idx), orig_text).strip() or orig_text
+        if rtl:
+            txt = fix_rtl_subtitle_text(txt, tgt_code)
         srt_blocks.append(
             f"{idx}\n{_format_srt_time(st)} --> {_format_srt_time(en)}\n{txt}\n"
         )
     dest_srt.parent.mkdir(parents=True, exist_ok=True)
-    dest_srt.write_text("\n".join(srt_blocks) + "\n", encoding="utf-8")
+    encoding = "utf-8-sig" if rtl else "utf-8"
+    dest_srt.write_text("\n".join(srt_blocks) + "\n", encoding=encoding)
 
     elapsed = time.perf_counter() - t0
     if proc_log:

@@ -347,6 +347,7 @@ def stitch_episodes(
             [c.duration for c in ordered_clips],
             subtitle_files,
             merged_srt_tmp,
+            lang=subtitle_lang,
         )
         if merged_srt is not None:
             iso_l, title_l = normalize_lang_iso639_2(subtitle_lang)

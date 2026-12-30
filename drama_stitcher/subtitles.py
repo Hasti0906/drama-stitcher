@@ -15,6 +15,58 @@ _TS_RE = re.compile(
     r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})"
 )
 
+_RTL_LANGS = {"fa", "fas", "per", "ar", "ara", "he", "heb", "ur", "urd", "ps", "pus", "ku", "kur"}
+_BIDI_CONTROLS_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_HAS_RTL_CHAR_RE = re.compile(r"[\u0590-\u08ff\ufb50-\ufdff\ufe70-\ufeff]")
+
+# Unicode BiDi control characters for universal RTL subtitle rendering (VLC, PotPlayer, MPV, mov_text)
+_RLE = "\u202b"  # Right-to-Left Embedding
+_PDF = "\u202c"  # Pop Directional Formatting
+_RLM = "\u200f"  # Right-to-Left Mark
+
+
+def is_rtl_lang(lang: str) -> bool:
+    """Return True if `lang` is a right-to-left language (Persian, Arabic, Hebrew, Urdu, etc.)."""
+    low = (lang or "").strip().lower().split("-")[0].split("_")[0]
+    return low in _RTL_LANGS
+
+
+def fix_rtl_subtitle_text(text: str, lang: str = "fa") -> str:
+    """Normalize Persian/RTL punctuation and anchor BiDi direction per line.
+
+    Wraps each RTL line with U+202B (RLE) + U+200F (RLM) ... U+200F (RLM) + U+202C (PDF)
+    so trailing periods, question marks, exclamation marks, and ellipses stay at the
+    visual left (end of sentence) instead of jumping to the right in LTR-default players.
+    Idempotent: strips existing BiDi controls before re-applying.
+    """
+    if not text or not is_rtl_lang(lang):
+        return text
+
+    low = (lang or "").strip().lower().split("-")[0].split("_")[0]
+    is_persian_or_arabic = low in ("fa", "fas", "per", "ar", "ara", "ur", "urd", "ps", "pus", "ku", "kur")
+
+    fixed_lines: list[str] = []
+    for raw_line in text.split("\n"):
+        line = _BIDI_CONTROLS_RE.sub("", raw_line).strip()
+        if not line:
+            continue
+        if is_persian_or_arabic and _HAS_RTL_CHAR_RE.search(line):
+            # Convert ASCII question mark / comma / semicolon to native Persian/Arabic marks
+            line = line.replace("?", "؟").replace(";", "؛")
+            # Replace ASCII comma with Persian comma when adjacent to Persian/Arabic characters
+            line = re.sub(r"(?<=[\u0600-\u06ff]),", "،", line)
+            line = re.sub(r",(?=\s*[\u0600-\u06ff])", "،", line)
+            # Clean stray whitespace before terminal punctuation
+            line = re.sub(r"\s+([.!؟،؛:])", r"\1", line)
+            # Normalize spaced ellipsis ("..." / ". . .")
+            line = re.sub(r"\s*\.\s*\.\s*\.", "...", line)
+
+        if _HAS_RTL_CHAR_RE.search(line):
+            line = f"{_RLE}{_RLM}{line}{_RLM}{_PDF}"
+        fixed_lines.append(line)
+
+    return "\n".join(fixed_lines)
+
 
 def _to_seconds(h: Optional[str], m: str, s: str, ms: str) -> float:
     hours = int(h) if h else 0
@@ -183,6 +235,7 @@ def merge_episode_subtitles(
     clip_durations: Sequence[float],
     subtitle_files: Sequence[Optional[Path]],
     dest_srt: Path,
+    lang: str = "",
 ) -> tuple[Optional[Path], int]:
     """Merge per-episode .vtt/.srt files into a single timeline-synced UTF-8 .srt file.
 
@@ -195,6 +248,7 @@ def merge_episode_subtitles(
     cue_num = 1
     offset_sec = 0.0
     eps_with_subs = 0
+    rtl = is_rtl_lang(lang)
 
     for dur, sub_path in zip(clip_durations, subtitle_files):
         ep_dur = max(0.0, float(dur))
@@ -214,10 +268,11 @@ def merge_episode_subtitles(
                         continue
                     abs_start = offset_sec + c_start
                     abs_end = offset_sec + c_end
+                    out_body = fix_rtl_subtitle_text(body, lang) if rtl else body
                     merged_blocks.append(
                         f"{cue_num}\n"
                         f"{_format_srt_time(abs_start)} --> {_format_srt_time(abs_end)}\n"
-                        f"{body}\n"
+                        f"{out_body}\n"
                     )
                     cue_num += 1
         offset_sec += ep_dur
@@ -226,5 +281,7 @@ def merge_episode_subtitles(
         return None, 0
 
     dest_srt.parent.mkdir(parents=True, exist_ok=True)
-    dest_srt.write_text("\n".join(merged_blocks) + "\n", encoding="utf-8")
+    # UTF-8 with BOM for RTL subtitles ensures Windows players (PotPlayer/VLC/MPC) auto-detect UTF-8
+    encoding = "utf-8-sig" if rtl else "utf-8"
+    dest_srt.write_text("\n".join(merged_blocks) + "\n", encoding=encoding)
     return dest_srt, eps_with_subs
