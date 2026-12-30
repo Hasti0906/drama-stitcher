@@ -11,6 +11,8 @@ import shutil
 import subprocess
 from typing import Callable, Optional, Sequence
 
+from .subtitles import merge_episode_subtitles, normalize_lang_iso639_2
+
 # Callback signature: (stage_id, label, completed, total)
 ProgressCallback = Callable[[str, str, int, int], None]
 
@@ -114,6 +116,9 @@ class StitchReport:
     final_dimensions: str
     final_codec: str
     final_bitrate_kbps: int
+    subtitles_embedded: bool = False
+    subtitles_episodes: int = 0
+    subtitle_sidecar: Optional[Path] = None
 
 
 def probe_clip(path: Path, title: str) -> ClipInfo:
@@ -273,6 +278,8 @@ def stitch_episodes(
     add_chapters: bool = True,
     use_gpu: bool = True,
     progress_cb: Optional[ProgressCallback] = None,
+    subtitle_files: Optional[Sequence[Optional[Path]]] = None,
+    subtitle_lang: str = "en",
 ) -> StitchReport:
     """Stitch ordered (path, label) clips into `output_file`.
 
@@ -309,12 +316,24 @@ def stitch_episodes(
 
     concat_list = work_dir / "_concat_list.txt"
     chapters_file = work_dir / "_chapters.txt"
+    merged_srt_tmp = work_dir / "_merged_subs.srt"
     norm_dir = work_dir / "_norm_clips"
     tmp_out = work_dir / "_stitching_output.tmp.mp4"
 
     if add_chapters:
         _write_chapters_file(ordered_clips, chapters_file, series_title)
 
+    # Merge per-episode soft subtitles (synced to exact ffprobe clip durations — zero hard-burning!)
+    merged_srt: Optional[Path] = None
+    subs_ep_count = 0
+    if subtitle_files and any(p is not None and p.exists() for p in subtitle_files):
+        merged_srt, subs_ep_count = merge_episode_subtitles(
+            [c.duration for c in ordered_clips],
+            subtitle_files,
+            merged_srt_tmp,
+        )
+
+    iso_lang, lang_title = normalize_lang_iso639_2(subtitle_lang)
     stream_copy = _can_stream_copy(ordered_clips)
 
     try:
@@ -322,15 +341,45 @@ def stitch_episodes(
             if progress_cb:
                 progress_cb("mux", f"Stitching {total_eps} episodes (lossless stream copy)...", 0, 1)
             concat_lines = [
-                f"file '{c.path.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                f"file '{c.path.resolve().as_posix().replace(chr(39), chr(92) + chr(39) + chr(39))}'"
                 for c in ordered_clips
             ]
             concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
+            next_in = 1
+            chap_idx: Optional[int] = None
+            sub_idx: Optional[int] = None
             if add_chapters:
-                cmd.extend(["-i", str(chapters_file), "-map", "0", "-map_metadata", "1"])
-            cmd.extend(["-c", "copy", "-movflags", "+faststart", str(tmp_out)])
+                cmd.extend(["-i", str(chapters_file)])
+                chap_idx = next_in
+                next_in += 1
+            if merged_srt is not None:
+                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(merged_srt)])
+                sub_idx = next_in
+                next_in += 1
+
+            cmd.extend(["-map", "0:v", "-map", "0:a?"])
+            if sub_idx is not None:
+                cmd.extend(["-map", f"{sub_idx}:0"])
+            if chap_idx is not None:
+                cmd.extend(["-map_metadata", str(chap_idx)])
+
+            cmd.extend(["-c:v", "copy", "-c:a", "copy"])
+            if sub_idx is not None:
+                cmd.extend(
+                    [
+                        "-c:s",
+                        "mov_text",
+                        f"-metadata:s:s:0",
+                        f"language={iso_lang}",
+                        f"-metadata:s:s:0",
+                        f"title={lang_title}",
+                        "-disposition:s:0",
+                        "default",
+                    ]
+                )
+            cmd.extend(["-movflags", "+faststart", str(tmp_out)])
             mode = "lossless (stream copy)"
         else:
             # Stage 2: Normalize mismatched clips independently (GPU-accelerated when available!)
@@ -373,15 +422,45 @@ def stitch_episodes(
                 progress_cb("mux", "Muxing final MP4 + chapters...", 0, 1)
 
             concat_lines = [
-                f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                f"file '{p.resolve().as_posix().replace(chr(39), chr(92) + chr(39) + chr(39))}'"
                 for p in norm_paths
             ]
             concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
+            next_in = 1
+            chap_idx = None
+            sub_idx = None
             if add_chapters:
-                cmd.extend(["-i", str(chapters_file), "-map", "0", "-map_metadata", "1"])
-            cmd.extend(["-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(tmp_out)])
+                cmd.extend(["-i", str(chapters_file)])
+                chap_idx = next_in
+                next_in += 1
+            if merged_srt is not None:
+                cmd.extend(["-sub_charenc", "UTF-8", "-i", str(merged_srt)])
+                sub_idx = next_in
+                next_in += 1
+
+            cmd.extend(["-map", "0:v", "-map", "0:a?"])
+            if sub_idx is not None:
+                cmd.extend(["-map", f"{sub_idx}:0"])
+            if chap_idx is not None:
+                cmd.extend(["-map_metadata", str(chap_idx)])
+
+            cmd.extend(["-c:v", "copy", "-c:a", "copy", "-bsf:a", "aac_adtstoasc"])
+            if sub_idx is not None:
+                cmd.extend(
+                    [
+                        "-c:s",
+                        "mov_text",
+                        f"-metadata:s:s:0",
+                        f"language={iso_lang}",
+                        f"-metadata:s:s:0",
+                        f"title={lang_title}",
+                        "-disposition:s:0",
+                        "default",
+                    ]
+                )
+            cmd.extend(["-movflags", "+faststart", str(tmp_out)])
             mode = f"re-encoded via {enc_label} ({target_w}x{target_h})"
 
         res = subprocess.run(cmd, capture_output=True, text=True)
@@ -401,6 +480,11 @@ def stitch_episodes(
         final_path = work_dir / final_name
         tmp_out.replace(final_path)
 
+        sidecar_path: Optional[Path] = None
+        if merged_srt is not None and merged_srt.exists():
+            sidecar_path = final_path.with_suffix(".srt")
+            shutil.copy2(merged_srt, sidecar_path)
+
         codec_str = "/".join(p for p in (final_info.video_codec, final_info.audio_codec) if p) or "unknown"
         bitrate_kbps = int(round(final_info.bit_rate / 1000)) if final_info.bit_rate else 0
 
@@ -414,10 +498,14 @@ def stitch_episodes(
             final_dimensions=final_info.dimensions,
             final_codec=codec_str,
             final_bitrate_kbps=bitrate_kbps,
+            subtitles_embedded=merged_srt is not None,
+            subtitles_episodes=subs_ep_count,
+            subtitle_sidecar=sidecar_path,
         )
     finally:
         concat_list.unlink(missing_ok=True)
         chapters_file.unlink(missing_ok=True)
+        merged_srt_tmp.unlink(missing_ok=True)
         shutil.rmtree(norm_dir, ignore_errors=True)
         if tmp_out.exists():
             tmp_out.unlink(missing_ok=True)

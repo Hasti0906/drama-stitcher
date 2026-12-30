@@ -56,6 +56,7 @@ from .search import (
     search_http_sites,
 )
 from .stitcher import StitchReport, stitch_episodes
+from .subtitles import download_subtitle_file, save_subtitle_text
 
 console = Console()
 DEFAULT_QUEUE_FILE = PROJECT_ROOT / "queue.txt"
@@ -213,6 +214,7 @@ async def run_drama_pipeline(
     )
     add_chapters = bool(settings.get("add_chapters", True))
     use_gpu = bool(settings.get("use_gpu_encoding", True))
+    soft_subtitles = bool(settings.get("soft_subtitles", True))
     concurrency = max(1, int(settings.get("max_concurrent_downloads", 3)))
     visible_browser = (
         visible_browser_override
@@ -314,6 +316,8 @@ async def run_drama_pipeline(
 
         # Download episodes (resolve stream right before downloading to avoid token expiry)
         downloaded_files: dict[int, tuple[Path, str]] = {}
+        downloaded_subs: dict[int, Path] = {}
+        subtitle_lang_detected = "en"
         failed: dict[int, tuple[Episode, str]] = {}
 
         async def _download_batch(
@@ -339,10 +343,11 @@ async def run_drama_pipeline(
                 return f"{label} [green]OK:{batch_ok}[/green] [red]Fail:{batch_fail}[/red]"
 
             async def _worker(ep: Episode, task_id) -> None:
-                nonlocal batch_ok, batch_fail, consecutive_fails, aborted_early, drm_detected
+                nonlocal batch_ok, batch_fail, consecutive_fails, aborted_early, drm_detected, subtitle_lang_detected
                 if aborted_early:
                     return
                 dest = ep_dir / f"ep_{ep.index:03d}.mp4"
+                sub_dest = ep_dir / f"ep_{ep.index:03d}.vtt"
                 async with sem:
                     if aborted_early:
                         return
@@ -354,6 +359,8 @@ async def run_drama_pipeline(
                                     f"This drama uses {drm} and cannot be downloaded or stitched."
                                 )
                             downloaded_files[ep.index] = (dest, ep.title)
+                            if soft_subtitles and sub_dest.exists() and sub_dest.stat().st_size > 20:
+                                downloaded_subs[ep.index] = sub_dest
                             failed.pop(ep.index, None)
                             batch_ok += 1
                             consecutive_fails = 0
@@ -367,6 +374,8 @@ async def run_drama_pipeline(
                         # Clear any stale failed stream URL before retrying
                         if ep.index in failed and not ep.sources:
                             ep.stream_url = None
+                            ep.subtitle_url = None
+                            ep.subtitle_text = None
                             if hasattr(adapter, "forget_episode_stream"):
                                 adapter.forget_episode_stream(ep.index)  # type: ignore[attr-defined]
 
@@ -379,6 +388,22 @@ async def run_drama_pipeline(
                             headers=headers,
                             stream_type=ep.stream_type,
                         )
+                        # Fetch soft subtitle track if available (never hard-burned!)
+                        sub_note = ""
+                        if soft_subtitles:
+                            saved_sub: Path | None = None
+                            if ep.subtitle_text:
+                                saved_sub = save_subtitle_text(ep.subtitle_text, sub_dest)
+                            elif ep.subtitle_url:
+                                saved_sub = await download_subtitle_file(
+                                    ep.subtitle_url, sub_dest, headers=headers
+                                )
+                            if saved_sub:
+                                downloaded_subs[ep.index] = saved_sub
+                                if ep.subtitle_lang:
+                                    subtitle_lang_detected = ep.subtitle_lang
+                                sub_note = f" | sub={ep.subtitle_lang or 'en'}"
+
                         downloaded_files[ep.index] = (dest, ep.title)
                         failed.pop(ep.index, None)
                         batch_ok += 1
@@ -387,7 +412,7 @@ async def run_drama_pipeline(
                         sz = dest.stat().st_size / (1024 * 1024)
                         proc_log.log(
                             f"Ep {ep.index:03d} | OK | dur={dur:.2f}s | size={sz:.2f}MB | "
-                            f"sha256={sha256_file(dest)[:12]} | stream={stream_url}"
+                            f"sha256={sha256_file(dest)[:12]}{sub_note} | stream={stream_url}"
                         )
                     except DRMProtectedError as drm_exc:
                         err_msg = str(drm_exc)
@@ -535,12 +560,13 @@ async def run_drama_pipeline(
             if dup_pairs:
                 ep_lookup = {ep.index: ep for ep in selected_episodes}
 
-                # Step A: Check for trailing Ep-1 source padding (verify the first trailing ep once!)
-                trailing_pad = _find_trailing_ep1_padding(ep_hashes)
-                trimmed_pad: list[int] = []
-                if trailing_pad:
-                    # Re-download just the first trailing dummy ep once to confirm it's genuinely source padding
-                    probe_idx = trailing_pad[0]
+                # Step A: Detect broken/corrupt trailing Ep-1 duplicates!
+                # When a site repeats Episode 1 at the end (e.g. Ep 58-60 == Ep 1), the source itself
+                # is broken/missing the real ending — verify once, then ABORT & discard all broken clips
+                # instead of silently trimming and stitching an incomplete movie!
+                trailing_ep1_dups = _find_trailing_ep1_padding(ep_hashes)
+                if trailing_ep1_dups:
+                    probe_idx = trailing_ep1_dups[0]
                     probe_path, _ = downloaded_files.pop(probe_idx)
                     probe_path.unlink(missing_ok=True)
                     probe_ep = ep_lookup[probe_idx]
@@ -550,39 +576,38 @@ async def run_drama_pipeline(
                     await _download_batch(
                         [probe_ep],
                         max_workers=1,
-                        label=f"Verifying trailing Ep {probe_idx} (suspected Ep-1 source padding)...",
+                        label=f"Verifying trailing Ep {probe_idx} (suspected broken Ep-1 duplicate)...",
                     )
                     ep_hashes = _compute_episode_hashes()
                     if ep_hashes.get(probe_idx) == ep_hashes.get(1):
-                        # Confirmed source-side trailing Ep-1 padding! Trim all contiguous trailing copies.
-                        trimmed_pad = _find_trailing_ep1_padding(ep_hashes)
-                        pad_range = _format_episode_range(trimmed_pad)
-                        for idx in trimmed_pad:
-                            if idx in downloaded_files:
-                                p_dup, _ = downloaded_files.pop(idx)
-                                p_dup.unlink(missing_ok=True)
-                            failed.pop(idx, None)
-                        selected_episodes = [ep for ep in selected_episodes if ep.index not in trimmed_pad]
-                        selected_indices = [ep.index for ep in selected_episodes]
-                        ep_range_label = _format_episode_range(selected_indices)
+                        bad_trailing = _find_trailing_ep1_padding(ep_hashes)
+                        bad_range = _format_episode_range(bad_trailing)
                         proc_log.log(
-                            f"SOURCE_PADDING_TRIMMED | Trimmed trailing Ep 1 duplicate(s): {pad_range} "
-                            f"-> stitching real {ep_range_label}"
+                            f"SOURCE_CORRUPT | Trailing episode(s) {bad_range} on {series.template} "
+                            f"are exact duplicates of Episode 1 — aborting stitch and discarding broken clips."
                         )
+                        shutil.rmtree(ep_dir, ignore_errors=True)
                         console.print(
                             Panel.fit(
-                                f"[bold yellow]Source Padding Auto-Trimmed[/bold yellow]\n"
-                                f"Trailing episode(s) [cyan]{pad_range}[/cyan] on [magenta]{series.template}[/magenta] "
-                                f"were exact duplicates of Episode 1.\n"
-                                f"Dropped dummy padding and stitching real episodes: [bold green]{ep_range_label}[/bold green].",
-                                border_style="yellow",
+                                f"[bold red]Broken Source Detected — Stitch Aborted[/bold red]\n"
+                                f"Trailing episode(s) [yellow]{bad_range}[/yellow] on [magenta]{series.template}[/magenta] "
+                                f"are exact duplicates of Episode 1.\n"
+                                f"This source's episode list is corrupt/incomplete, so all temporary clips were discarded.\n"
+                                f"Try downloading [bold]{series.title}[/bold] from another supported site instead.",
+                                border_style="red",
                             )
                         )
-                        # Recompute remaining duplicates after trimming trailing padding
-                        dup_pairs = _find_duplicate_indices(ep_hashes)
-                    else:
-                        # Re-download gave a real different episode! Recompute duplicates normally.
-                        dup_pairs = _find_duplicate_indices(ep_hashes)
+                        if not batch_mode:
+                            play_error_tone(sound_style)
+                        return PipelineResult(
+                            url=url,
+                            title=series.title,
+                            status="failed",
+                            episode_range=ep_range_label,
+                            error=f"Broken source: {bad_range} duplicate Ep 1",
+                        )
+                    # Re-download produced a real distinct episode! Recompute duplicates normally.
+                    dup_pairs = _find_duplicate_indices(ep_hashes)
 
                 # Step B: Re-download BOTH episodes in any non-padding duplicate pair
                 # (re-downloading both orig_idx and dup_idx heals stale RESUMED files on orig_idx!)
@@ -698,6 +723,9 @@ async def run_drama_pipeline(
                 break
 
     ordered_files = [downloaded_files[ep.index] for ep in selected_episodes if ep.index in downloaded_files]
+    ordered_subs: list[Path | None] = [
+        downloaded_subs.get(ep.index) for ep in selected_episodes if ep.index in downloaded_files
+    ]
     if not ordered_files:
         console.print("[red]No episodes were downloaded successfully. Aborting stitch.[/red]")
         if not batch_mode:
@@ -755,6 +783,8 @@ async def run_drama_pipeline(
                 add_chapters=add_chapters,
                 use_gpu=use_gpu,
                 progress_cb=_on_stitch_progress,
+                subtitle_files=ordered_subs if soft_subtitles else None,
+                subtitle_lang=subtitle_lang_detected,
             )
     finally:
         if stitch_hib:
@@ -776,10 +806,16 @@ async def run_drama_pipeline(
         if is_incomplete
         else f"[bold green]Done! All {len(ordered_files)}/{len(selected_episodes)} episodes stitched.[/bold green]"
     )
+    sub_summary = (
+        f"Soft-embedded (mov_text) + .srt ({report.subtitles_episodes}/{len(ordered_files)} eps)"
+        if report.subtitles_embedded
+        else "None (burned-in or unavailable)"
+    )
     proc_log.log(
         f"STITCH_DONE | file={out_path.name} | eps={len(ordered_files)}/{len(selected_episodes)} | "
         f"dur={report.duration:.1f}s | size={size_mb:.1f}MB | source={report.source_quality_summary} | "
-        f"final={report.final_quality} ({report.final_dimensions}, {report.final_codec}) | mode={report.mode}"
+        f"final={report.final_quality} ({report.final_dimensions}, {report.final_codec}) | "
+        f"subs={sub_summary} | mode={report.mode}"
     )
 
     console.print(
@@ -794,6 +830,7 @@ async def run_drama_pipeline(
             f"[dim]({report.final_dimensions}, {report.final_codec}{bitrate_str})[/dim]\n"
             f"Stitch Mode: [magenta]{report.mode}[/magenta]   "
             f"Chapters: [cyan]{'Yes' if add_chapters else 'No'}[/cyan]\n"
+            f"Subtitles: [cyan]{sub_summary}[/cyan]\n"
             f"Process Log: [dim]{proc_log.series_log_path}[/dim]",
             title=panel_title,
             border_style=panel_border,
@@ -1206,11 +1243,16 @@ def settings_menu(config: dict[str, Any]) -> None:
             "Search site priority order",
             " > ".join(cur_prio),
         )
+        table.add_row(
+            "10",
+            "Soft subtitles (embed mov_text + .srt when available)",
+            "Yes" if s.get("soft_subtitles", True) else "No",
+        )
         console.print()
         console.print(table)
         choice = Prompt.ask(
             "Choose setting to edit (or 'b' to go back)",
-            choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "b"],
+            choices=["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "b"],
             default="b",
         )
         if choice == "b":
@@ -1254,6 +1296,8 @@ def settings_menu(config: dict[str, Any]) -> None:
                 if p not in final_prio:
                     final_prio.append(p)
             s["site_priority"] = final_prio
+        elif choice == "10":
+            s["soft_subtitles"] = not bool(s.get("soft_subtitles", True))
         save_config(config)
         console.print("[green]Settings saved.[/green]")
 

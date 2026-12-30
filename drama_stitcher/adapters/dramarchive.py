@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 import httpx
 
 from ..browser import DEFAULT_USER_AGENT, BrowserSession
+from ..subtitles import pick_preferred_subtitle
 from .base import Episode, SeriesInfo, SiteAdapter
 
 
@@ -170,4 +171,12 @@ class DramarchiveAdapter(SiteAdapter):
         episode.stream_type = "hls" if src_type == "HLS" or ".m3u8" in full_url.lower() else "mp4"
         episode.stream_url = full_url
         episode.headers = {"Referer": episode.page_url, "Origin": origin}
+
+        # Capture soft subtitle track if the API provides one (e.g. /api/subtitle/<uuid>?lang=en)
+        picked_sub = pick_preferred_subtitle(data.get("subtitles") or [])
+        if picked_sub:
+            raw_sub, sub_lang = picked_sub
+            episode.subtitle_url = raw_sub if raw_sub.startswith("http") else f"{origin}{raw_sub}"
+            episode.subtitle_lang = sub_lang
+
         return full_url, episode.headers

@@ -18,6 +18,9 @@ class Episode:
     stream_type: str = "auto"  # "auto", "mp4", or "hls"
     sources: dict[str, str] = field(default_factory=dict)
     headers: dict[str, str] = field(default_factory=dict)
+    subtitle_url: Optional[str] = None
+    subtitle_lang: str = "en"
+    subtitle_text: Optional[str] = None
 
     def pick_source(self, preferred_quality: str = "1080") -> Optional[str]:
         if self.sources:

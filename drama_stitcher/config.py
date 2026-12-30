@@ -48,6 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "visible_browser": False,
         "completion_sound": "guitar",
         "use_gpu_encoding": True,
+        "soft_subtitles": True,
         "site_priority": ["dramarchive", "dramatip", "chartdrama", "dramakizz", "dramafren"],
     },
 }

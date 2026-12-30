@@ -1,0 +1,230 @@
+"""Soft subtitle fetching, WebVTT/SRT parsing, and timestamp-synced merging (zero hard-burning)."""
+
+from __future__ import annotations
+
+import html as html_lib
+import re
+from pathlib import Path
+from typing import Optional, Sequence
+
+import httpx
+
+from .browser import DEFAULT_USER_AGENT
+
+_TS_RE = re.compile(
+    r"(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(?:(\d{1,2}):)?(\d{2}):(\d{2})[.,](\d{1,3})"
+)
+
+
+def _to_seconds(h: Optional[str], m: str, s: str, ms: str) -> float:
+    hours = int(h) if h else 0
+    mins = int(m)
+    secs = int(s)
+    millis = int(ms.ljust(3, "0")[:3])
+    return hours * 3600.0 + mins * 60.0 + secs + millis / 1000.0
+
+
+def _format_srt_time(seconds: float) -> str:
+    total_ms = max(0, int(round(seconds * 1000)))
+    h, rem = divmod(total_ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _clean_cue_text(lines: list[str]) -> str:
+    cleaned: list[str] = []
+    for ln in lines:
+        # Strip WebVTT styling tags like <c.color>, <v Speaker>, <b>, etc., keep plain readable text
+        t = re.sub(r"</?(?:c|v|lang|ruby|rt)[^>]*>", "", ln)
+        t = re.sub(r"</?(?:b|i|u|font)[^>]*>", "", t, flags=re.I)
+        t = html_lib.unescape(t).strip()
+        if t:
+            cleaned.append(t)
+    return "\n".join(cleaned)
+
+
+def parse_subtitles(raw_text: str) -> list[tuple[float, float, str]]:
+    """Parse WebVTT (.vtt) or SubRip (.srt) text into ordered (start_sec, end_sec, text) cues."""
+    if not raw_text:
+        return []
+    text = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+
+    cues: list[tuple[float, float, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i].strip()
+        m = _TS_RE.search(line)
+        if not m:
+            i += 1
+            continue
+        start = _to_seconds(m.group(1), m.group(2), m.group(3), m.group(4))
+        end = _to_seconds(m.group(5), m.group(6), m.group(7), m.group(8))
+        i += 1
+        cue_lines: list[str] = []
+        while i < n and lines[i].strip() != "":
+            cue_lines.append(lines[i])
+            i += 1
+        body = _clean_cue_text(cue_lines)
+        if body and end > start:
+            cues.append((start, end, body))
+    return cues
+
+
+def normalize_lang_iso639_2(lang: str) -> tuple[str, str]:
+    """Map a short language tag (e.g. 'en', 'zh', 'id') to (ISO-639-2 code, display title)."""
+    low = (lang or "en").strip().lower().split("-")[0].split("_")[0]
+    mapping = {
+        "en": ("eng", "English"),
+        "eng": ("eng", "English"),
+        "zh": ("zho", "Chinese"),
+        "cn": ("zho", "Chinese"),
+        "zho": ("zho", "Chinese"),
+        "ja": ("jpn", "Japanese"),
+        "jp": ("jpn", "Japanese"),
+        "ko": ("kor", "Korean"),
+        "kr": ("kor", "Korean"),
+        "es": ("spa", "Spanish"),
+        "fr": ("fra", "French"),
+        "de": ("deu", "German"),
+        "pt": ("por", "Portuguese"),
+        "id": ("ind", "Indonesian"),
+        "th": ("tha", "Thai"),
+        "vi": ("vie", "Vietnamese"),
+        "ar": ("ara", "Arabic"),
+        "fa": ("fas", "Persian"),
+        "ru": ("rus", "Russian"),
+        "tr": ("tur", "Turkish"),
+    }
+    return mapping.get(low, ("eng", "English"))
+
+
+def pick_preferred_subtitle(subtitles: Sequence[dict]) -> tuple[str, str] | None:
+    """Choose the best subtitle entry (preferring English, then default, then first available).
+
+    Returns (url, lang_code) or None.
+    """
+    candidates: list[tuple[int, str, str]] = []
+    for idx, item in enumerate(subtitles):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or item.get("src") or item.get("file") or "").strip()
+        if not url:
+            continue
+        lang = str(item.get("lang") or item.get("language") or item.get("srclang") or "").strip().lower()
+        label = str(item.get("label") or item.get("name") or "").strip().lower()
+        is_def = bool(item.get("isDefault") or item.get("default"))
+
+        if lang.startswith("en") or "english" in label or "ingilizce" in label or "İngilizce".lower() in label:
+            prio = 0
+        elif is_def:
+            prio = 1
+        else:
+            prio = 2 + idx
+        candidates.append((prio, url, lang or "en"))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0])
+    _, best_url, best_lang = candidates[0]
+    return best_url, best_lang
+
+
+async def download_subtitle_file(
+    url: str,
+    dest: Path,
+    headers: Optional[dict[str, str]] = None,
+) -> Path | None:
+    """Download a .vtt/.srt subtitle URL to `dest` and validate it has at least one cue."""
+    if dest.exists() and dest.stat().st_size > 20:
+        try:
+            if parse_subtitles(dest.read_text(encoding="utf-8", errors="ignore")):
+                return dest
+        except Exception:
+            pass
+
+    req_headers = {"User-Agent": DEFAULT_USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=15.0) as client:
+            resp = await client.get(url, headers=req_headers)
+            if resp.status_code == 403 and ("Referer" in req_headers or "Origin" in req_headers):
+                no_ref = {k: v for k, v in req_headers.items() if k.lower() not in ("referer", "origin")}
+                resp = await client.get(url, headers=no_ref)
+            if resp.status_code != 200:
+                return None
+            text = resp.text
+    except Exception:
+        return None
+
+    cues = parse_subtitles(text)
+    if not cues:
+        return None
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    return dest
+
+
+def save_subtitle_text(text: str, dest: Path) -> Path | None:
+    """Validate and save raw VTT/SRT subtitle text directly to `dest`."""
+    if not text or not parse_subtitles(text):
+        return None
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(text, encoding="utf-8")
+    return dest
+
+
+def merge_episode_subtitles(
+    clip_durations: Sequence[float],
+    subtitle_files: Sequence[Optional[Path]],
+    dest_srt: Path,
+) -> tuple[Optional[Path], int]:
+    """Merge per-episode .vtt/.srt files into a single timeline-synced UTF-8 .srt file.
+
+    Uses the exact `clip_durations` (from ffprobe) so subtitle cues stay synced across
+    all episodes, matching the MP4 chapter markers.
+
+    Returns (dest_srt_or_None, episodes_with_subs_count).
+    """
+    merged_blocks: list[str] = []
+    cue_num = 1
+    offset_sec = 0.0
+    eps_with_subs = 0
+
+    for dur, sub_path in zip(clip_durations, subtitle_files):
+        ep_dur = max(0.0, float(dur))
+        if sub_path and sub_path.exists():
+            try:
+                raw = sub_path.read_text(encoding="utf-8", errors="ignore")
+                cues = parse_subtitles(raw)
+            except Exception:
+                cues = []
+            if cues:
+                eps_with_subs += 1
+                for st, en, body in cues:
+                    # Clamp cue times so a trailing cue never bleeds into the next episode
+                    c_start = min(st, max(0.0, ep_dur - 0.05)) if ep_dur > 0.1 else st
+                    c_end = min(en, ep_dur) if ep_dur > 0.1 else en
+                    if c_end <= c_start:
+                        continue
+                    abs_start = offset_sec + c_start
+                    abs_end = offset_sec + c_end
+                    merged_blocks.append(
+                        f"{cue_num}\n"
+                        f"{_format_srt_time(abs_start)} --> {_format_srt_time(abs_end)}\n"
+                        f"{body}\n"
+                    )
+                    cue_num += 1
+        offset_sec += ep_dur
+
+    if not merged_blocks:
+        return None, 0
+
+    dest_srt.parent.mkdir(parents=True, exist_ok=True)
+    dest_srt.write_text("\n".join(merged_blocks) + "\n", encoding="utf-8")
+    return dest_srt, eps_with_subs

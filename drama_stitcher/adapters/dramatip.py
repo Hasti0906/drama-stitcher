@@ -279,6 +279,8 @@ class DramatipAdapter(SiteAdapter):
 
             found: list[tuple[str, dict[str, str]]] = []
             fallback_requests: list[tuple[str, dict[str, str]]] = []
+            captured_sub_urls: list[str] = []
+            captured_sub_texts: list[str] = []
             stream_event = asyncio.Event()
             nav_ready = False
 
@@ -328,6 +330,24 @@ class DramatipAdapter(SiteAdapter):
                 if is_media_url or is_media_ct:
                     if 200 <= resp.status < 300:
                         _record(resp.url, resp.request.headers, verified=True)
+                elif (
+                    nav_ready
+                    and 200 <= resp.status < 300
+                    and (
+                        any(ext in lower_url for ext in (".vtt", ".srt"))
+                        or "text/vtt" in ct
+                        or "subrip" in ct
+                    )
+                    and not any(s in lower_url for s in ("doubleclick", "googlesyndication", "popads"))
+                ):
+                    if resp.url not in captured_sub_urls:
+                        captured_sub_urls.append(resp.url)
+                    try:
+                        stxt = await resp.text()
+                        if stxt and ("-->" in stxt or "WEBVTT" in stxt):
+                            captured_sub_texts.append(stxt)
+                    except Exception:
+                        pass
                 elif ("application/json" in ct or "text/x-component" in ct) and host in resp.url:
                     # Only parse RSC/JSON belonging to THIS episode URL (never prefetched next-episode RSC!)
                     if expected_suffix in resp.url or "/api/" in resp.url:
@@ -485,6 +505,38 @@ class DramatipAdapter(SiteAdapter):
                 chosen_headers = dict(raw_headers)
                 chosen_headers.setdefault("Referer", f"{origin}/")
                 chosen_headers.setdefault("Origin", origin)
+
+                # Capture soft subtitle track if present (network .vtt/.srt or DOM <track> blob)
+                if captured_sub_texts:
+                    episode.subtitle_text = captured_sub_texts[0]
+                elif captured_sub_urls:
+                    episode.subtitle_url = captured_sub_urls[0]
+                else:
+                    try:
+                        dom_sub = await page.evaluate(
+                            """async () => {
+                                const track = document.querySelector('video track[src]');
+                                if (track && track.src) {
+                                    if (track.src.startsWith('blob:')) {
+                                        try {
+                                            const r = await fetch(track.src);
+                                            return {text: await r.text(), lang: track.srclang || 'en'};
+                                        } catch {}
+                                    }
+                                    return {url: track.src, lang: track.srclang || 'en'};
+                                }
+                                return null;
+                            }"""
+                        )
+                        if isinstance(dom_sub, dict):
+                            if dom_sub.get("text"):
+                                episode.subtitle_text = str(dom_sub["text"])
+                            elif dom_sub.get("url"):
+                                episode.subtitle_url = str(dom_sub["url"])
+                            if dom_sub.get("lang"):
+                                episode.subtitle_lang = str(dom_sub["lang"])
+                    except Exception:
+                        pass
 
                 # Record stream identity so no later episode can ever accidentally reuse it
                 self._used_streams[_stream_identity(chosen_url)] = episode.index

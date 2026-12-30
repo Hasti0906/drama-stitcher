@@ -16,6 +16,7 @@ import httpx
 
 from ..browser import DEFAULT_USER_AGENT, BrowserSession
 from ..downloader import DRMProtectedError
+from ..subtitles import pick_preferred_subtitle
 from .base import Episode, SeriesInfo, SiteAdapter
 
 # Fallback _serverFn hashes (auto-refreshed from JS bundles if the site ever redeploys)
@@ -393,4 +394,12 @@ class DramakizzAdapter(SiteAdapter):
         )
         episode.stream_url = stream_url
         episode.headers = {"Referer": f"{origin}/", "Origin": origin}
+
+        # Capture soft subtitle track if DramaKizz returns one in `subtitles`
+        picked_sub = pick_preferred_subtitle(res.get("subtitles") or [])
+        if picked_sub:
+            raw_sub, sub_lang = picked_sub
+            episode.subtitle_url = raw_sub if raw_sub.startswith("http") else f"{origin}{raw_sub}"
+            episode.subtitle_lang = sub_lang
+
         return stream_url, episode.headers

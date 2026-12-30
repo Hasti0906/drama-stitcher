@@ -49,7 +49,7 @@ I built **Drama Stitcher** as a personal-use local media pipeline to turn fragme
 - **Concurrent Downloads with Resume & Recovery:** Downloads episodes concurrently via `httpx` / `yt-dlp` with resume support, missing-episode retry prompts, and optional partial stitching (clearly tagged `INCOMPLETE`).
 - **Dual `ffprobe` Quality Audit & Smart Naming:** Inspects every downloaded episode *and* the final stitched movie with `ffprobe`, naming files cleanly like `Drama Title [Ep 1-60] [720p].mp4`.
 - **Lossless Stitching with GPU Hardware Fallback:** Uses FFmpeg stream copy (`-c copy`) when codecs match—stitching 50–60 episodes in seconds—and automatically normalizes mixed-resolution clips using GPU hardware encoding (`NVIDIA NVENC`, `Intel QuickSync`, `AMD AMF`, or `Windows MF`, with CPU fallback) and live progress bars.
-- **Native MP4 Chapter Markers:** Embeds `Episode 1`, `Episode 2`, … chapter metadata so you can jump straight to any episode in VLC or mobile video players.
+- **Native MP4 Chapter Markers & Soft Subtitles:** Embeds `Episode 1`, `Episode 2`, … chapter metadata AND automatically merges any per-episode `.vtt`/`.srt` subtitles into a synced **soft subtitle track** (`mov_text` inside the `.mp4` + matching `.srt` sidecar — zero hard-burning, toggleable ON/OFF in any player).
 
 ### Interactive UX & Automation
 - **Rich Interactive TUI + Direct CLI:** Use the guided menu (or double-click `run.bat`) for everyday runs, or pass flags directly for scripted workflows.
@@ -201,6 +201,7 @@ drama-stitcher/
 │   ├── browser.py           # Playwright browser helper with ad/overlay blocking
 │   ├── downloader.py        # Concurrent MP4 / HLS downloader with resume
 │   ├── stitcher.py          # Dual ffprobe audit, lossless/GPU FFmpeg stitcher & chapters
+│   ├── subtitles.py         # WebVTT/SRT fetcher & timeline-synced soft subtitle merger
 │   ├── history.py           # Duplicate-aware download history
 │   ├── notify.py            # Synthesized acoustic guitar & felt piano chimes
 │   ├── power.py             # Live [H] hotkey Windows hibernate controller
