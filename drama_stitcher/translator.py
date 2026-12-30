@@ -33,10 +33,11 @@ from .usage_log import record_api_call
 TranslateProgressCallback = Callable[[int, int, str], None]
 
 DEFAULT_GEMINI_MODEL = "gemini-helium"
-DEFAULT_BATCH_SIZE = 65
+DEFAULT_BATCH_SIZE = 90
 DEFAULT_CONTEXT_OVERLAP = 5
 DEFAULT_MIN_REQUEST_INTERVAL_SEC = 4.5
-DEFAULT_REQUEST_TIMEOUT_MS = 120_000  # 2-minute hard socket timeout (prevents infinite hangs!)
+DEFAULT_REQUEST_TIMEOUT_SEC = 120.0  # 2-minute hard HTTP socket timeout (passed to client_args!)
+DEFAULT_REQUEST_TIMEOUT_MS = int(DEFAULT_REQUEST_TIMEOUT_SEC * 1000)
 DEFAULT_MAX_RETRIES = 5
 
 LANGUAGE_LABELS: dict[str, tuple[str, str]] = {
@@ -148,7 +149,21 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in txt or "resource_exhausted" in txt or "quota" in txt or "rate limit" in txt
 
 
+def _is_daily_quota_exhausted(exc: Exception) -> bool:
+    """Return True if a 429 error explicitly indicates the daily (RPD) quota is exhausted."""
+    txt = str(exc).lower()
+    if not _is_rate_limit_error(exc):
+        return False
+    return (
+        "per day" in txt
+        or "daily" in txt
+        or bool(re.search(r"retry\s+in\s+\d+\s*h", txt))
+    )
+
+
 def _is_retryable_error(exc: Exception) -> bool:
+    if _is_daily_quota_exhausted(exc):
+        return False  # Daily quota won't recover in 60s — pause cleanly and preserve checkpoint!
     if _is_rate_limit_error(exc):
         return True
     cls_name = type(exc).__name__.lower()
@@ -201,7 +216,11 @@ class GeminiSubtitleTranslator:
         self.proc_log = proc_log
         self._client = genai.Client(
             api_key=key,
-            http_options={"timeout": DEFAULT_REQUEST_TIMEOUT_MS},
+            http_options={
+                "timeout": DEFAULT_REQUEST_TIMEOUT_MS,
+                "client_args": {"timeout": DEFAULT_REQUEST_TIMEOUT_SEC},
+                "retry_options": {"attempts": 1},
+            },
         )
         self._last_call_ts = 0.0
 
@@ -329,7 +348,14 @@ def test_gemini_connection(
 
     t0 = time.perf_counter()
     try:
-        client = genai.Client(api_key=key, http_options={"timeout": 30_000})
+        client = genai.Client(
+            api_key=key,
+            http_options={
+                "timeout": 20_000,
+                "client_args": {"timeout": 20.0},
+                "retry_options": {"attempts": 1},
+            },
+        )
         resp = client.interactions.create(
             model=model,
             input="Reply with exactly: OK",

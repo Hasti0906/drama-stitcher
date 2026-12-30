@@ -54,7 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "asr_source_lang": "zh",
         "ai_target_lang": "en",
         "gemini_model": "gemini-helium",
-        "gemini_daily_rpd_budget": 250,
+        "gemini_daily_rpd_budget": 20,
         "gemini_min_interval_sec": 4.5,
     },
 }

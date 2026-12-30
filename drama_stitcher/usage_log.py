@@ -19,10 +19,10 @@ _PACIFIC_STD = timezone(timedelta(hours=-8))
 # Conservative reference Free Tier daily request budgets (user-editable in Settings).
 # Google updates per-account Free Tier limits dynamically at https://aistudio.google.com/rate-limit
 DEFAULT_FREE_RPD_ESTIMATE: dict[str, int] = {
-    "gemini-helium": 250,
-    "gemini-4-hydrogen": 250,
-    "gemini-3.5-flash-lite": 1000,
-    "gemini-3.1-flash-lite": 1000,
+    "gemini-helium": 20,
+    "gemini-4-hydrogen": 20,
+    "gemini-3.5-flash-lite": 500,
+    "gemini-3.1-flash-lite": 500,
 }
 
 
