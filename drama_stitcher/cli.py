@@ -786,6 +786,9 @@ async def run_drama_pipeline(
                 subtitle_files=ordered_subs if soft_subtitles else None,
                 subtitle_lang=subtitle_lang_detected,
             )
+    except Exception as stitch_exc:
+        proc_log.log(f"STITCH_FAIL | {stitch_exc}")
+        raise
     finally:
         if stitch_hib:
             single_hib_armed = stitch_hib.should_hibernate()

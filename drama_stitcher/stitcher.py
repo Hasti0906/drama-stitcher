@@ -168,6 +168,12 @@ def summarize_source_qualities(clips: Sequence[ClipInfo]) -> tuple[bool, str]:
     return False, "Mixed: " + ", ".join(parts)
 
 
+def _concat_file_line(path: Path) -> str:
+    """Format a path safely for FFmpeg's concat demuxer (escapes apostrophes as '\\'')."""
+    escaped = path.resolve().as_posix().replace("'", "'\\''")
+    return f"file '{escaped}'"
+
+
 def _escape_ffmetadata(text: str) -> str:
     return (
         text.replace("\\", "\\\\")
@@ -340,10 +346,7 @@ def stitch_episodes(
         if stream_copy:
             if progress_cb:
                 progress_cb("mux", f"Stitching {total_eps} episodes (lossless stream copy)...", 0, 1)
-            concat_lines = [
-                f"file '{c.path.resolve().as_posix().replace(chr(39), chr(92) + chr(39) + chr(39))}'"
-                for c in ordered_clips
-            ]
+            concat_lines = [_concat_file_line(c.path) for c in ordered_clips]
             concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
@@ -421,10 +424,7 @@ def stitch_episodes(
             if progress_cb:
                 progress_cb("mux", "Muxing final MP4 + chapters...", 0, 1)
 
-            concat_lines = [
-                f"file '{p.resolve().as_posix().replace(chr(39), chr(92) + chr(39) + chr(39))}'"
-                for p in norm_paths
-            ]
+            concat_lines = [_concat_file_line(p) for p in norm_paths]
             concat_list.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
 
             cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(concat_list)]
