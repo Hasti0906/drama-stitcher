@@ -33,9 +33,10 @@ from .usage_log import record_api_call
 TranslateProgressCallback = Callable[[int, int, str], None]
 
 DEFAULT_GEMINI_MODEL = "gemini-helium"
-DEFAULT_BATCH_SIZE = 90
+DEFAULT_BATCH_SIZE = 65
 DEFAULT_CONTEXT_OVERLAP = 5
 DEFAULT_MIN_REQUEST_INTERVAL_SEC = 4.5
+DEFAULT_REQUEST_TIMEOUT_MS = 120_000  # 2-minute hard socket timeout (prevents infinite hangs!)
 DEFAULT_MAX_RETRIES = 5
 
 LANGUAGE_LABELS: dict[str, tuple[str, str]] = {
@@ -150,10 +151,27 @@ def _is_rate_limit_error(exc: Exception) -> bool:
 def _is_retryable_error(exc: Exception) -> bool:
     if _is_rate_limit_error(exc):
         return True
+    cls_name = type(exc).__name__.lower()
+    if any(k in cls_name for k in ("timeout", "connect", "protocol", "network", "readerror")):
+        return True
     txt = str(exc).lower()
     return any(
         k in txt
-        for k in ("500", "502", "503", "504", "unavailable", "deadline", "timeout", "connection", "reset")
+        for k in (
+            "500",
+            "502",
+            "503",
+            "504",
+            "unavailable",
+            "deadline",
+            "timeout",
+            "timed out",
+            "connection",
+            "reset",
+            "eof",
+            "broken pipe",
+            "remoteprotocol",
+        )
     )
 
 
@@ -181,7 +199,10 @@ class GeminiSubtitleTranslator:
         self.min_interval_sec = max(0.0, float(min_interval_sec))
         self.max_retries = max(1, int(max_retries))
         self.proc_log = proc_log
-        self._client = genai.Client(api_key=key)
+        self._client = genai.Client(
+            api_key=key,
+            http_options={"timeout": DEFAULT_REQUEST_TIMEOUT_MS},
+        )
         self._last_call_ts = 0.0
 
         self.api_calls = 0
@@ -206,6 +227,7 @@ class GeminiSubtitleTranslator:
         operation: str,
         series_title: str,
         thinking_level: str = "low",
+        status_cb: Optional[Callable[[str], None]] = None,
     ) -> BaseModel:
         last_exc: Optional[Exception] = None
         for attempt in range(1, self.max_retries + 1):
@@ -283,6 +305,10 @@ class GeminiSubtitleTranslator:
 
                 suggested = _parse_retry_delay(str(exc))
                 backoff = suggested if suggested is not None else min(90.0, 10.0 * (2 ** (attempt - 1)))
+                if status_cb:
+                    status_cb(
+                        f"Retry {attempt}/{self.max_retries} for {operation} after {status} (waiting {backoff:.0f}s)..."
+                    )
                 time.sleep(backoff)
 
         raise RuntimeError(
@@ -303,7 +329,7 @@ def test_gemini_connection(
 
     t0 = time.perf_counter()
     try:
-        client = genai.Client(api_key=key)
+        client = genai.Client(api_key=key, http_options={"timeout": 30_000})
         resp = client.interactions.create(
             model=model,
             input="Reply with exactly: OK",
@@ -554,6 +580,7 @@ def translate_srt_file(
                 operation=f"translate_batch_{b_idx}" + ("_fill" if sub_pass > 0 else ""),
                 series_title=series_title,
                 thinking_level="low",
+                status_cb=(lambda msg, _b=b_idx: progress_cb(_b - 1, total_batches, msg)) if progress_cb else None,
             )
             expected_set = set(cur_missing)
             for item in out_obj.translations:
