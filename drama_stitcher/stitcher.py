@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from typing import Callable, Optional, Sequence
 
-from .subtitles import merge_episode_subtitles, normalize_lang_iso639_2
+from .subtitles import merge_episode_subtitles, normalize_lang_iso639_2, retime_srt_for_episode_durations
 
 # Callback signature: (stage_id, label, completed, total)
 ProgressCallback = Callable[[str, str, int, int], None]
@@ -338,15 +338,41 @@ def _escape_ffmetadata(text: str) -> str:
     )
 
 
-def _write_chapters_file(clips: Sequence[ClipInfo], dest: Path, series_title: str) -> None:
+def _probe_duration_fast(path: Path) -> float:
+    """Fast ffprobe format duration lookup for post-normalization .ts clips."""
+    raw = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        stderr=subprocess.DEVNULL,
+        text=True,
+        timeout=15,
+    )
+    return float(raw.strip() or 0.0)
+
+
+def _write_chapters_file(
+    clips: Sequence[ClipInfo],
+    dest: Path,
+    series_title: str,
+    durations_override: Optional[Sequence[float]] = None,
+) -> None:
     lines = [
         ";FFMETADATA1",
         f"title={_escape_ffmetadata(series_title)}",
         "",
     ]
     cursor_ms = 0
-    for clip in clips:
-        dur_ms = max(1, int(round(clip.duration * 1000)))
+    durs = durations_override if durations_override and len(durations_override) == len(clips) else [c.duration for c in clips]
+    for clip, dur in zip(clips, durs):
+        dur_ms = max(1, int(round(max(0.0, float(dur)) * 1000)))
         end_ms = cursor_ms + dur_ms
         lines.extend(
             [
@@ -598,6 +624,41 @@ def stitch_episodes(
                 done_norm += 1
                 if progress_cb:
                     progress_cb("normalize", norm_label, done_norm, total_eps)
+
+        if progress_cb:
+            progress_cb("mux", "Syncing chapters & subtitles to normalized clips...", 0, 1)
+
+        # Probe actual post-normalization .ts durations so chapters & subtitles have ZERO cumulative drift
+        # even across 150-200 episode GPU-normalized dramas!
+        norm_durs: list[float] = [0.0] * total_eps
+        with ThreadPoolExecutor(max_workers=min(8, total_eps)) as pool:
+            dur_futs = {pool.submit(_probe_duration_fast, norm_paths[i]): i for i in range(total_eps)}
+            for fut in as_completed(dur_futs):
+                norm_durs[dur_futs[fut]] = fut.result()
+
+        if add_chapters:
+            _write_chapters_file(ordered_clips, chapters_file, series_title, durations_override=norm_durs)
+
+        nonlocal sub_tracks, subs_ep_count
+        src_durs = [c.duration for c in ordered_clips]
+        if premerged_subtitles and sub_tracks:
+            retimed_tracks: list[tuple[Path, str, str, str]] = []
+            for t_idx, (srt_p, short_l, iso_l, title_l) in enumerate(sub_tracks):
+                retimed_p = norm_dir / f"_retimed_{t_idx}_{short_l}.srt"
+                retime_srt_for_episode_durations(srt_p, src_durs, norm_durs, retimed_p, lang=short_l)
+                retimed_tracks.append((retimed_p, short_l, iso_l, title_l))
+            sub_tracks = retimed_tracks
+        elif subtitle_files and any(p is not None and p.exists() for p in subtitle_files):
+            merged_srt, subs_ep_count = merge_episode_subtitles(
+                norm_durs,
+                subtitle_files,
+                merged_srt_tmp,
+                lang=subtitle_lang,
+            )
+            if merged_srt is not None:
+                iso_l, title_l = normalize_lang_iso639_2(subtitle_lang)
+                short_l = (subtitle_lang or "en").strip().lower().split("-")[0].split("_")[0] or "en"
+                sub_tracks = [(merged_srt, short_l, iso_l, title_l)]
 
         if progress_cb:
             progress_cb("mux", "Muxing final MP4 + chapters...", 0, 1)

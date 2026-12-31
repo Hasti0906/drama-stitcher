@@ -285,3 +285,52 @@ def merge_episode_subtitles(
     encoding = "utf-8-sig" if rtl else "utf-8"
     dest_srt.write_text("\n".join(merged_blocks) + "\n", encoding=encoding)
     return dest_srt, eps_with_subs
+
+
+def retime_srt_for_episode_durations(
+    source_srt: Path,
+    source_durations: Sequence[float],
+    actual_durations: Sequence[float],
+    dest_srt: Path,
+    lang: str = "",
+) -> Path:
+    """Re-time an already-merged SRT from pre-normalization to post-normalization episode durations.
+
+    Eliminates cumulative AAC/MPEG-TS padding drift across long GPU-normalized dramas (e.g. 100-200 eps).
+    """
+    raw = source_srt.read_text(encoding="utf-8-sig", errors="ignore")
+    cues = parse_subtitles(raw)
+    if not cues or len(source_durations) != len(actual_durations) or not source_durations:
+        dest_srt.parent.mkdir(parents=True, exist_ok=True)
+        dest_srt.write_text(raw, encoding="utf-8-sig" if is_rtl_lang(lang) else "utf-8")
+        return dest_srt
+
+    src_starts = [0.0]
+    for d in source_durations:
+        src_starts.append(src_starts[-1] + max(0.0, float(d)))
+
+    act_starts = [0.0]
+    for d in actual_durations:
+        act_starts.append(act_starts[-1] + max(0.0, float(d)))
+
+    n_eps = len(source_durations)
+    rtl = is_rtl_lang(lang)
+    ep_ptr = 0
+    blocks: list[str] = []
+
+    for idx, (st, en, body) in enumerate(cues, start=1):
+        while ep_ptr < n_eps - 1 and st >= src_starts[ep_ptr + 1] - 0.005:
+            ep_ptr += 1
+        shift = act_starts[ep_ptr] - src_starts[ep_ptr]
+        ep_cap = act_starts[ep_ptr + 1]
+        new_st = min(st + shift, max(act_starts[ep_ptr], ep_cap - 0.05))
+        new_en = min(en + shift, ep_cap)
+        if new_en <= new_st:
+            new_en = new_st + 0.25
+        out_body = fix_rtl_subtitle_text(body, lang) if rtl else body
+        blocks.append(f"{idx}\n{_format_srt_time(new_st)} --> {_format_srt_time(new_en)}\n{out_body}\n")
+
+    dest_srt.parent.mkdir(parents=True, exist_ok=True)
+    encoding = "utf-8-sig" if rtl else "utf-8"
+    dest_srt.write_text("\n".join(blocks) + "\n", encoding=encoding)
+    return dest_srt

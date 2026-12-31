@@ -34,6 +34,7 @@ _MAX_CJK_CHARS_PER_CUE = 26
 _MAX_LATIN_CHARS_PER_CUE = 64
 _MAX_CUE_DURATION_SEC = 5.5
 _MIN_CUE_DURATION_SEC = 0.25
+_MAX_INTERNAL_SILENCE_MS = 1200  # Split Paraformer cues across >1.2s silent pauses!
 
 _SOFT_SPLIT_CHARS = set("，,、；;：:！？!?。.")
 
@@ -136,10 +137,51 @@ def _split_paraformer_sentence(
     fallback_start_ms: int,
     fallback_end_ms: int,
 ) -> list[tuple[float, float, str]]:
-    """Split a long Paraformer sentence into clean subtitle cues using char-level timestamps."""
+    """Split a Paraformer sentence into clean subtitle cues using char-level timestamps.
+
+    First splits across any internal silence gap > 1.2s (so pauses never stretch a single cue
+    for 6-8 seconds), then splits long phrases naturally on punctuation.
+    """
     clean = text.strip()
     if not clean:
         return []
+
+    # Step 1: Split across internal silence gaps (> 1.2s) using FunASR's token timestamps!
+    if timestamps and len(timestamps) >= 2:
+        gap_splits: list[int] = []
+        for ti in range(1, len(timestamps)):
+            if timestamps[ti][0] - timestamps[ti - 1][1] >= _MAX_INTERNAL_SILENCE_MS:
+                gap_splits.append(ti)
+        if gap_splits:
+            # Map token indices onto characters of `clean` (ignoring punctuation when counting tokens)
+            char_positions: list[int] = [
+                ci for ci, ch in enumerate(clean) if re.match(r"[\w\u4e00-\u9fff]", ch)
+            ]
+            if len(char_positions) >= len(gap_splits) + 1:
+                n_ts = len(timestamps)
+                n_ch = len(char_positions)
+                sub_results: list[tuple[float, float, str]] = []
+                prev_ti = 0
+                prev_ci = 0
+                for g_ti in gap_splits + [n_ts]:
+                    if g_ti >= n_ts:
+                        cut_ci = len(clean)
+                    else:
+                        mapped_idx = min(n_ch - 1, max(0, int(round((g_ti / n_ts) * n_ch))))
+                        cut_ci = char_positions[mapped_idx]
+                        # Keep any immediately preceding punctuation attached to the previous chunk
+                        while cut_ci > prev_ci and clean[cut_ci - 1] in " \t":
+                            cut_ci -= 1
+                    sub_txt = clean[prev_ci:cut_ci].strip()
+                    sub_ts = timestamps[prev_ti:g_ti]
+                    if sub_txt and sub_ts:
+                        sub_results.extend(
+                            _split_paraformer_sentence(sub_txt, sub_ts, sub_ts[0][0], sub_ts[-1][1])
+                        )
+                    prev_ti = g_ti
+                    prev_ci = cut_ci
+                if sub_results:
+                    return sub_results
 
     # Detect whether this segment is predominantly Latin/English vs CJK
     cjk_chars = len(re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", clean))
