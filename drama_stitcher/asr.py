@@ -447,9 +447,15 @@ class LocalASREngine:
         return cues
 
     def _transcribe_faster_whisper(self, wav_path: Path) -> list[tuple[float, float, str]]:
+        import soundfile as sf
+
+        # Pass float32 numpy array directly (avoids faster-whisper's av.open metadata_errors kwarg bug on PyAV >=16)
+        audio, _sr = sf.read(str(wav_path), dtype="float32")
+        if audio.ndim > 1:
+            audio = audio.mean(axis=1)
         lang = None if self.source_lang in ("", "auto") else self.source_lang
         segments, _info = self._model.transcribe(
-            str(wav_path),
+            audio,
             language=lang,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 400},
