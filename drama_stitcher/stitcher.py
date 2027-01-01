@@ -101,6 +101,7 @@ class ClipInfo:
     video_time_base: str = ""
     r_frame_rate: str = ""
     video_extradata_size: int = 0
+    has_b_frames: int = 0
     audio_channels: int = 0
     audio_profile: str = ""
 
@@ -305,6 +306,7 @@ def probe_clip(path: Path, title: str) -> ClipInfo:
         video_time_base=str(v_stream.get("time_base") or ""),
         r_frame_rate=str(v_stream.get("r_frame_rate") or ""),
         video_extradata_size=int(v_stream.get("extradata_size") or 0),
+        has_b_frames=int(v_stream.get("has_b_frames") or 0),
         audio_channels=int(a_stream.get("channels") or 0),
         audio_profile=str(a_stream.get("profile") or ""),
     )
@@ -388,13 +390,29 @@ def _write_chapters_file(
     dest.write_text("\n".join(lines), encoding="utf-8")
 
 
-def _can_stream_copy(clips: Sequence[ClipInfo]) -> bool:
-    """Only allow lossless -c copy when ALL video & audio stream parameters match strictly.
+def _is_hw_decoder_friendly(clip: ClipInfo) -> bool:
+    """Return False for exotic H.264 streams (e.g. libwz264 Level 5.1 / 5 B-frames) that break VLC D3D11/DXVA."""
+    if clip.video_codec != "h264":
+        return True
+    # High B-frame pyramid (>=4) or Level >=5.1 on <=1080p frequently causes frozen mosaic in VLC HW decode
+    if clip.has_b_frames >= 4:
+        return False
+    short_side = min(clip.width, clip.height) if clip.width and clip.height else 0
+    if clip.video_level >= 51 and short_side <= 1120:
+        return False
+    return True
 
-    Checking pix_fmt, H.264 profile/level/extradata_size, time_base, r_frame_rate, and
-    audio_channels prevents silent MP4 seam corruption (PTS jumps & AAC channel errors).
+
+def _can_stream_copy(clips: Sequence[ClipInfo]) -> bool:
+    """Only allow lossless -c copy when ALL video & audio stream parameters match strictly
+    and are safe for standard hardware video decoders (VLC / Windows / mobile).
+
+    Checking pix_fmt, H.264 profile/level/extradata_size/has_b_frames, time_base, r_frame_rate,
+    and audio_channels prevents silent MP4 seam corruption and VLC hardware-decoder mosaic bugs.
     """
     if not clips:
+        return False
+    if any(not _is_hw_decoder_friendly(c) for c in clips):
         return False
     first = clips[0]
     return all(
@@ -440,6 +458,12 @@ def _normalize_single_clip(
                 "30",
                 "-g",
                 "60",
+                "-bf",
+                "2",
+                "-profile:v",
+                "high",
+                "-level:v",
+                "4.1",
                 "-pix_fmt",
                 "yuv420p",
                 "-c:v",
